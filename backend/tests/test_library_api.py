@@ -890,3 +890,34 @@ def test_symlink_only_image_directory_is_not_available(tmp_path, monkeypatch):
     assert svc._image_info(top_symlink_dir) is None
     scanned_with_top = {item["name"]: item for item in lib_svc._scan_filesystem_images()}
     assert "symlink-dir" not in scanned_with_top or scanned_with_top["symlink-dir"]["state"] == "missing"
+});
+
+@pytest.mark.asyncio
+async def test_patch_template_validates_oob_mgmt_bounds_and_excludes_port_forwards(client, lib_settings):
+    _seed_veos(lib_settings)
+    endpoint = "/api/library/templates/qemu/veos"
+
+    info = (await client.get("/api/library/templates")).json()["data"]["templates"][0]
+    schema_keys = {field["key"] for field in info["extras_schema"]}
+    assert "port_forwards" not in schema_keys
+    assert {"mgmt_access", "mgmt_nic_position", "mgmt_nic_index"} <= schema_keys
+
+    invalid = await client.patch(endpoint, json={
+        "extras": {"mgmt_access": "true", "mgmt_nic_position": "manual", "mgmt_nic_index": 99},
+    })
+    assert invalid.json()["code"] == 422
+
+    valid = await client.patch(endpoint, json={
+        "extras": {"mgmt_access": "true", "mgmt_nic_position": "manual", "mgmt_nic_index": 2},
+    })
+    assert valid.json()["code"] == 200
+
+    # Disabling mgmt_access must not fail 422 even when stale manual/out-of-range index remains
+    disabled = await client.patch(endpoint, json={
+        "extras": {"mgmt_access": "false", "mgmt_nic_position": "manual", "mgmt_nic_index": 99},
+    })
+    assert disabled.json()["code"] == 200
+
+    # Re-enabling mgmt_access with stale out-of-range index is rejected with 422
+    reenabled_invalid = await client.patch(endpoint, json={"extras": {"mgmt_access": "true"}})
+    assert reenabled_invalid.json()["code"] == 422
