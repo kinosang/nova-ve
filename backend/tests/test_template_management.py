@@ -414,7 +414,7 @@ def test_builtin_paloalto_template_matches_eve_pnetlab_image_layout(
     assert paloalto["console_type"] == "telnet"
     assert paloalto["second_console"] == "https"
     assert paloalto["extras"]["qemu_nic"] == "virtio-net-pci"
-    assert paloalto["extras"]["qemu_version"] == "2.12.0"
+    assert "qemu_version" not in paloalto["extras"]
     assert paloalto["extras"]["mgmt_access"] == "true"
     assert paloalto["extras"]["mgmt_nic_position"] == "first"
     assert paloalto["capabilities"] == {
