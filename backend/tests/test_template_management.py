@@ -508,9 +508,11 @@ def test_builtin_fortimanager_and_fortiadc_oob_defaults(
     assert fmg["extras"]["mgmt_nic_position"] == "first"
 
     fad = templates["fortiadc"]
-    assert fad["second_console"] is None
-    assert "mgmt_access" not in fad["extras"]
-    assert "mgmt_nic_position" not in fad["extras"]
+    assert fad["second_console"] == "https"
+    assert fad["extras"]["mgmt_access"] == "true"
+    assert fad["extras"]["mgmt_nic_position"] == "first"
+    assert fad["extras"]["mgmt_mode"] == "static"
+    assert fad["extras"]["mgmt_static_cidr"] == "192.168.1.99/24"
 
 
 def test_builtin_iol_template_matches_imported_i86bi_linux_folders(
