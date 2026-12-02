@@ -494,6 +494,25 @@ def test_builtin_arubacx_template_enables_first_nic_oob_and_https_second_console
     assert template["extras"]["mgmt_nic_position"] == "first"
 
 
+def test_builtin_fortimanager_and_fortiadc_oob_defaults(
+    monkeypatch, template_settings
+):
+    template_settings.TEMPLATES_DIR = REPO_ROOT / "backend" / "templates"
+    monkeypatch.setattr("app.services.template_service.get_settings", lambda: template_settings)
+
+    templates = TemplateService().list_templates("qemu")
+    fmg = templates["fortimanager"]
+    assert fmg["ram"] == 6144
+    assert fmg["second_console"] == "https"
+    assert fmg["extras"]["mgmt_access"] == "true"
+    assert fmg["extras"]["mgmt_nic_position"] == "first"
+
+    fad = templates["fortiadc"]
+    assert fad["second_console"] is None
+    assert "mgmt_access" not in fad["extras"]
+    assert "mgmt_nic_position" not in fad["extras"]
+
+
 def test_builtin_iol_template_matches_imported_i86bi_linux_folders(
     monkeypatch, template_settings
 ):

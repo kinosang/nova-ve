@@ -7,11 +7,15 @@ image_aliases:
   - "fortimanager-*"
   - "-fmg-"
 cpu: 2
-ram: 4096
+ram: 6144
 ethernet: 4
 console_type: telnet
+second_console: https
 qemu_nic: virtio-net-pci
 qemu_options: -machine type=pc,accel=kvm -no-user-config -nodefaults -display none -vga std -rtc base=utc
+extras:
+  mgmt_access: "true"
+  mgmt_nic_position: first
 capabilities:
   machine: pc
   hotplug: false
