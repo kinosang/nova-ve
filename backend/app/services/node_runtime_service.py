@@ -973,6 +973,17 @@ def _qemu_firmware_args(extras: dict[str, Any], work_dir: Path | None = None) ->
     """Omit work_dir for a preview that never touches the compute host's firmware."""
     if _extra_str(extras, "firmware") != "uefi":
         return []
+    # Editing an existing node can overlay the new template default on saved pflash options.
+    try:
+        options = shlex.split(_extra_str(extras, "qemu_options"))
+    except ValueError as exc:
+        raise NodeRuntimeError(f"Invalid qemu_options: {exc}") from exc
+    for flag, values in _parse_qemu_tokens(options):
+        if flag == "-bios":
+            return []
+        if flag in ("-machine", "-M", "-drive") and values:
+            if re.search(r"(?:^|,)(?:pflash[01]=|if=pflash(?:,|$))", values[0]):
+                return []
     if (_extra_str(extras, "architecture") or "x86_64") != "x86_64":
         raise NodeRuntimeError("OVMF requires an x86_64 QEMU node.")
 
@@ -988,6 +999,7 @@ def _qemu_firmware_args(extras: dict[str, Any], work_dir: Path | None = None) ->
                 with tempfile.TemporaryDirectory(dir=work_dir) as staging:
                     copied = Path(staging) / store.name
                     shutil.copyfile(seed, copied)
+                    copied.chmod(0o600)
                     copied.replace(store)
         except OSError as exc:
             raise NodeRuntimeError(f"Cannot initialize UEFI variables at {store}: {exc}") from exc
