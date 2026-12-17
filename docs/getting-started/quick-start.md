@@ -40,6 +40,44 @@ Set any of these as env vars before piping into `sudo bash`:
 | `NOVA_VE_QEMU_RELEASE` | `v1.0.0` | `nova-ve-qemu` GitHub Release tag to pull the pack from |
 | `NOVA_VE_QEMU_VERSIONS` | `2.12.1 4.1.0 5.2.0 11.1.3` | QEMU versions to install side-by-side under `/opt/nova-ve/qemu/` |
 
+## Optional wireless lab
+
+Use a Linux x86-64 image preparation host with `genisoimage` and OpenSSL.
+[Virtual WiFi 7.1.1](https://github.com/Raizo62/vwifi/releases/tag/v7.1.1)
+runs inside the guests, not as a shared listener on the controller.
+Prepare two fresh image directories under `images/qemu`, each with its own
+CML Ubuntu Wireless disk named `virtioa.qcow2`. From the checkout, run:
+
+```bash
+sudo bash deploy/scripts/install-vwifi.sh
+bash deploy/scripts/prepare-vwifi.sh ap "$AP_DIR/cdrom.iso"
+bash deploy/scripts/prepare-vwifi.sh client "$CLIENT_DIR/cdrom.iso"
+```
+
+Set `AP_DIR` to the `cml-wireless-ap-*` directory and `CLIENT_DIR` to
+`cml-wireless-client-*`. For offline installation, pass the upstream
+`vwifi-static-linux-x86_64.tar.gz` to the installer. Keep the generated
+CDs private and readable by `nova-ve`; they contain console password hashes.
+
+Connect the two `rf0` ports directly **before first boot**. Each pair needs
+a separate link: the AP and client reuse `198.18.0.1` and `.2` for the
+VirtIO transport. Never bridge this unauthenticated medium to a shared
+network. On the client, sign in as `cisco`, check `iw dev wlan0 link` for
+`openap`, then `ping -I wlan0 192.0.2.1` to test the simulated radio path.
+
+The Cisco CW9178I profile is separate. Use a `cisco-vap-9178-*` directory
+with a standalone-radio-enabled `sataa.qcow2`, an `apvirtual.env` configuration
+CD named `cdrom.iso`, and a runtime supporting `extras.firmware: uefi`.
+Use the Catalyst 9800-CL template for both CML and standalone images.
+Name the controller directory `c9800cl-<version>` and its disk `virtioa.qcow2`.
+Connect the AP uplink to the controller's management VLAN and provide DHCP.
+Set `WLC_IP` on the AP's CD to the wireless management address. On the
+17.18.03 CML controller, wait for PKI initialization before importing the
+matching identity using `bootflash:/manual_certs/manual_certs_paste.txt`.
+Check `show wireless management trustpoint` and `show ap summary` for
+certificate availability and registration. The Ubuntu radio pair does
+not implement CML AirDuct or attach to the controller.
+
 ## After install
 
 Open `http://<host>/` and log in with the admin credentials reported by the installer. See [First login](first-login.md).

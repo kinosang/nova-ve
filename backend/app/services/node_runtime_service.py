@@ -4282,6 +4282,8 @@ class NodeRuntimeService:
                 boot_spec=boot_spec,
             )
 
+        if _extra_bool(extras, "virtio_rng"):
+            cmd += ["-device", "virtio-rng-pci"]
         return cmd
 
     @staticmethod

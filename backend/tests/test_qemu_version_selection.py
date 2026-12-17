@@ -191,6 +191,27 @@ def test_boot_defaults_to_distro_binary_without_override(monkeypatch, tmp_path, 
     assert runtime["qemu_version"] == qemu_versions.default_version()
 
 
+def test_virtual_ap_keeps_uplink_and_seed_when_adding_rng(monkeypatch, tmp_path, registry_root):
+    from pathlib import Path
+    from app.services.template_service import TemplateService
+
+    settings = _runtime_settings(tmp_path, registry_root)
+    _patch_runtime(monkeypatch, settings, [])
+    settings.TEMPLATES_DIR = Path(__file__).resolve().parents[1] / "templates"
+    media = settings.IMAGES_DIR / "qemu" / "cisco-vap-9178-20260611"
+    media.mkdir()
+    (media / "sataa.qcow2").touch()
+    (media / "cdrom.iso").touch()
+    lab = _lab_node(TemplateService().template_extras("qemu", "cisco-vap"))
+    lab["nodes"]["1"].update(template="cisco-vap", image=media.name, ethernet=1)
+    preview = NodeRuntimeService().qemu_command_preview(lab, 1)
+    argv = [t["token"] for t in preview["tokens"]]
+    assert "virtio-rng-pci" in argv
+    assert any(arg.startswith("e1000,netdev=net0,") for arg in argv)
+    assert any(arg.startswith("ide-hd,bus=ahci0.0,") for arg in argv)
+    assert argv[argv.index("-cdrom") + 1] == str(media / "cdrom.iso")
+
+
 def test_boot_missing_version_raises_typed_install_hint(monkeypatch, tmp_path, registry_root):
     settings = _runtime_settings(tmp_path, registry_root)
     recorded_popen: list = []

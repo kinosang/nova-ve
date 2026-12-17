@@ -585,6 +585,10 @@ def test_builtin_iol_template_matches_imported_i86bi_linux_folders(
 @pytest.mark.parametrize(
     ("template_key", "matching", "other"),
     [
+        ("cisco-vap", ["cisco-vap-9178-20260611"], ["cml-wireless-ap-24-04-20260409"]),
+        ("cml-wireless-ap", ["cml-wireless-ap-24-04-20260409"], ["cisco-vap-9178-20260611"]),
+        ("cml-wireless-client", ["cml-wireless-client-24-04-20260611"], ["cml-wireless-ap-24-04-20260409"]),
+        ("c9800cl", ["c9800cl-17.18.03", "c9800cl-26.02.01"], ["cat9800-17.18.03", "cat9kv-17.18.02"]),
         ("winserver", ["WinServer-2019"], ["win-11-x64", "backup-winserver-2019"]),
         ("win", ["win-11-x64", "Win10-rs5-ltsc"], ["winserver-2019"]),
         ("vios", ["iosv-159-3", "vios-15.5"], ["iosvl2-2020", "viosl2-15.2"]),

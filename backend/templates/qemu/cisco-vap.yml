@@ -1,0 +1,22 @@
+type: qemu
+name: Cisco CW9178I Virtual AP
+image_aliases:
+  - "cisco-vap-9178-*"
+description: CAPWAP access point for the Catalyst 9800-CL. Requires a standalone radio bootstrap and an apvirtual.env configuration CD.
+icon_type: server
+cpu: 1
+ram: 1024
+ethernet: 1
+console_type: telnet
+architecture: x86_64
+disk_bus: sata
+qemu_nic: e1000
+extras:
+  firmware: uefi
+  virtio_rng: true
+capabilities:
+  machine: q35
+  hotplug: false
+  max_nics: 2
+interface_naming:
+  format: eth{n}

@@ -950,6 +950,18 @@ def test_pc_multi_disk_sata_keeps_the_ahci0_pin_with_few_nics(
     assert tokens.index("ahci,id=ahci0,bus=pci.0,addr=0x10") > last_nic
 
 
+def test_rng_leaves_pc_slot_16_for_sata_after_13_nics(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    svc = _service(tmp_path)
+    _touch_qcow2(tmp_path / "images" / "qemu" / "appliance" / "sataa.qcow2")
+    node = {
+        "name": "R1", "image": "appliance", "console": "telnet", "ethernet": 13,
+        "firstmac": "00:50:00:00:00:00", "machine_override": "pc",
+        "extras": {"disk_bus": "sata", "virtio_rng": True},
+    }
+    tokens = _preview_tokens(svc, node, monkeypatch)
+    assert tokens.index("ahci,id=ahci0,bus=pci.0,addr=0x10") < tokens.index("virtio-rng-pci")
+
+
 def test_pc_multi_disk_sata_with_16_nics_auto_places_the_ahci0_controller(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

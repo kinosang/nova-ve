@@ -1,0 +1,18 @@
+type: qemu
+name: CML Wireless AP
+image_aliases:
+  - "cml-wireless-ap-*"
+description: Ubuntu hostapd with a vwifi AP seed. Connect rf0 only to the matching Wireless Client on a private link.
+icon_type: server
+cpu: 1
+ram: 2048
+ethernet: 1
+console_type: telnet
+disk_bus: virtio
+qemu_nic: virtio-net-pci
+capabilities:
+  machine: pc
+  hotplug: false
+  max_nics: 1
+interface_naming:
+  format: rf{n}

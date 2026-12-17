@@ -40,6 +40,7 @@ from app.services.node_runtime_service import (
     _qemu_first_disk,
 )
 from app.schemas.node import validate_node_extras
+from tests.conftest import _stub_host_net_for_qemu_start
 
 
 def _touch_qcow2(path: Path) -> None:
@@ -416,6 +417,28 @@ def test_acceptance_mixed_bus_where_bootindex_holder_is_not_the_boot_disk(tmp_pa
     # bootindex goes to virtioa (min slot, then bus rank). The layout's boot
     # flag marks the bootindex holder, so the argv stays the same.
     _assert_managed_matches_legacy(tmp_path, ["sataa.qcow2", "virtioa.qcow2"], {"disk_bus": "sata"})
+
+
+@pytest.mark.parametrize("files,bus", [(["sataa.qcow2"], "sata"), (["hda.qcow2", "hdb.qcow2"], "scsi")])
+def test_rng_follows_pci_controllers_across_disk_migration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, files: list[str], bus: str
+):
+    _stub_host_net_for_qemu_start(monkeypatch)
+    svc = _service(tmp_path)
+    images = svc.settings.IMAGES_DIR
+    for filename in files:
+        _touch_qcow2(images / "qemu" / "fixture" / filename)
+    node = _node("fixture", {"disk_bus": bus})
+    node.update(machine_override="pc", ethernet=13, firstmac="52:54:00:00:00:10")
+    lab = _lab(node)
+    baseline = _preview_tokens(svc, lab)
+    assert "virtio-rng-pci" not in baseline
+
+    node["extras"]["virtio_rng"] = True
+    expected = baseline + ["-device", "virtio-rng-pci"]
+    assert _preview_tokens(svc, lab) == expected
+    node["extras"]["disks"] = _managed_layout_equivalent_to(node, images)
+    assert _preview_tokens(svc, lab) == expected
 
 
 def test_acceptance_hand_disagreeing_backing_keeps_the_name(tmp_path: Path):
