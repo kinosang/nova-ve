@@ -319,12 +319,12 @@ def test_upgrade_replaces_code_and_preserves_enrollment_and_runtime(host):
 
 
 def test_upgrade_installs_only_missing_packages_without_upgrading_others(host):
-    result = host.enrolled().run("--upgrade", MISSING_PACKAGES="tcpdump openssl")
+    result = host.enrolled().run("--upgrade", MISSING_PACKAGES="tcpdump openssl ovmf-generic")
 
     assert result.returncode == 0, result.stderr
     commands = host.commands()
     assert (
-        "apt-get install -y --no-install-recommends --no-upgrade --no-remove tcpdump openssl"
+        "apt-get install -y --no-install-recommends --no-upgrade --no-remove tcpdump openssl ovmf-generic"
         in commands
     )
     assert "needrestart=1" in commands

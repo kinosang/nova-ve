@@ -810,6 +810,7 @@ run apt-get install -y --no-install-recommends \
   npm \
   qemu-system-x86 \
   qemu-utils \
+  ovmf-generic \
   cmake \
   libelf-dev \
   libpcap-dev \

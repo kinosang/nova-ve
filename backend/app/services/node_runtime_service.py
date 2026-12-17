@@ -40,6 +40,7 @@ import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from contextlib import contextmanager, nullcontext
@@ -963,6 +964,38 @@ def local_execution() -> Iterator[None]:
 
 class NodeRuntimeError(Exception):
     pass
+
+
+_OVMF_DIR = Path("/usr/share/OVMF")
+
+
+def _qemu_firmware_args(extras: dict[str, Any], work_dir: Path | None = None) -> list[str]:
+    """Omit work_dir for a preview that never touches the compute host's firmware."""
+    if _extra_str(extras, "firmware") != "uefi":
+        return []
+    if (_extra_str(extras, "architecture") or "x86_64") != "x86_64":
+        raise NodeRuntimeError("OVMF requires an x86_64 QEMU node.")
+
+    code = _OVMF_DIR / "OVMF_CODE_4M.fd"
+    store = (work_dir or Path("<work-dir>")) / "OVMF_VARS.fd"
+    if work_dir is not None:
+        seed = _OVMF_DIR / "OVMF_VARS_4M.fd"
+        if not code.is_file() or not seed.is_file():
+            raise NodeRuntimeError(f"UEFI firmware missing in {_OVMF_DIR}. Install ovmf-generic on this compute host.")
+        try:
+            if not store.exists():
+                # Publish a complete variable store even if startup is interrupted mid-copy.
+                with tempfile.TemporaryDirectory(dir=work_dir) as staging:
+                    copied = Path(staging) / store.name
+                    shutil.copyfile(seed, copied)
+                    copied.replace(store)
+        except OSError as exc:
+            raise NodeRuntimeError(f"Cannot initialize UEFI variables at {store}: {exc}") from exc
+
+    return [
+        "-drive", f"if=pflash,unit=0,format=raw,readonly=on,file={_qemu_drive_path(code)}",
+        "-drive", f"if=pflash,unit=1,format=raw,file={_qemu_drive_path(store)}",
+    ]
 
 
 def _option_value(tokens: list[str], *names: str) -> str | None:
@@ -4597,6 +4630,7 @@ class NodeRuntimeService:
 
         work_dir = self._work_dir(lab_id, node_id)
         work_dir.mkdir(parents=True, exist_ok=True)
+        firmware_args = _qemu_firmware_args(extras, work_dir)
         image_name = str(node.get("image", "")).strip()
         disks, isos = discover_qemu_media(self.settings.IMAGES_DIR, image_name)
         # #701: validate a managed layout before anything is touched; its plan
@@ -4788,6 +4822,7 @@ class NodeRuntimeService:
             extra_args = _without_boot_option(extra_args)
         try:
             cmd = _merge_qemu_args(cmd, extra_args)
+            cmd.extend(firmware_args)
         except ValueError as exc:
             # Sweep TAPs we already created so the lab does not leak
             # kernel objects when arg parsing rejects the launch.
@@ -5028,6 +5063,7 @@ class NodeRuntimeService:
             extra_args = _without_boot_option(extra_args)
         try:
             merged_cmd = _merge_qemu_args(cmd, extra_args)
+            merged_cmd.extend(_qemu_firmware_args(extras))
         except ValueError as exc:
             raise NodeRuntimeError(
                 f"Invalid qemu_options (template {node.get('template') or 'unknown'}): {exc}"
