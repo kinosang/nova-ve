@@ -19,4 +19,4 @@ capabilities:
   hotplug: false
   max_nics: 2
 interface_naming:
-  format: eth{n}
+  explicit: [wired0, rf0]
