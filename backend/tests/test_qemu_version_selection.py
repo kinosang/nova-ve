@@ -163,6 +163,71 @@ def _lab_node(extras: dict) -> dict:
     }
 
 
+@pytest.mark.parametrize("option", [
+    "-machine type=pc,pflash0=ovmf-code -blockdev node-name=ovmf-code,driver=file,filename=/custom.fd",
+    "-drive file=/custom.fd,if=pflash,format=raw",
+    "-bios /custom.fd",
+])
+def test_explicit_firmware_survives_new_uefi_template_default(monkeypatch, tmp_path, registry_root, option):
+    settings = _runtime_settings(tmp_path, registry_root)
+    launches = []
+    _patch_runtime(monkeypatch, settings, launches)
+    monkeypatch.setattr("app.services.node_runtime_service._OVMF_DIR", tmp_path / "absent")
+    service = NodeRuntimeService()
+    lab = _lab_node({"firmware": "uefi", "qemu_options": option})
+    preview = service.qemu_command_preview(lab, 1)
+    service._start_qemu_node(lab, lab["nodes"]["1"])
+
+    for args in ([t["token"] for t in preview["tokens"]], launches[0]["cmd"]):
+        assert option in " ".join(args)
+        assert not any("OVMF_" in arg for arg in args)
+
+
+def test_uefi_isolates_boot_variables_and_preserves_them_on_restart(monkeypatch, tmp_path, registry_root):
+    settings = _runtime_settings(tmp_path, registry_root)
+    launches = []
+    _patch_runtime(monkeypatch, settings, launches)
+    firmware = tmp_path / "OVMF"
+    firmware.mkdir()
+    code = firmware / "OVMF_CODE_4M.fd"
+    code.write_bytes(b"firmware")
+    seed = firmware / "OVMF_VARS_4M.fd"
+    seed.write_bytes(b"factory")
+    monkeypatch.setattr("app.services.node_runtime_service._OVMF_DIR", firmware)
+    service = NodeRuntimeService()
+    lab = _lab_node({"firmware": "uefi"})
+    preview = service.qemu_command_preview(lab, 1)
+    assert any("<work-dir>/OVMF_VARS.fd" in t["token"] for t in preview["tokens"])
+    store = settings.TMP_DIR / lab["id"] / "1" / "OVMF_VARS.fd"
+    assert not store.exists()
+
+    service._start_qemu_node(lab, lab["nodes"]["1"])
+    cmd = launches[0]["cmd"]
+    assert f"if=pflash,unit=0,format=raw,readonly=on,file={code}" in cmd
+    assert f"if=pflash,unit=1,format=raw,file={store}" in cmd
+    assert store.read_bytes() == b"factory"
+    assert store.stat().st_mode & 0o777 == 0o600
+    store.write_bytes(b"changed")
+    service._start_qemu_node(lab, lab["nodes"]["1"])
+    assert store.read_bytes() == b"changed"
+    assert seed.read_bytes() == b"factory"
+
+
+def test_missing_ovmf_blocks_only_uefi_nodes(monkeypatch, tmp_path, registry_root):
+    settings = _runtime_settings(tmp_path, registry_root)
+    launches = []
+    _patch_runtime(monkeypatch, settings, launches)
+    monkeypatch.setattr("app.services.node_runtime_service._OVMF_DIR", tmp_path / "absent")
+    service = NodeRuntimeService()
+    lab = _lab_node({"firmware": "uefi"})
+    with pytest.raises(NodeRuntimeError, match="ovmf-generic"):
+        service._start_qemu_node(lab, lab["nodes"]["1"])
+    assert not launches
+    lab = _lab_node({})
+    service._start_qemu_node(lab, lab["nodes"]["1"])
+    assert not any("if=pflash" in arg for arg in launches[0]["cmd"])
+
+
 def test_boot_uses_registry_binary_for_pinned_version(monkeypatch, tmp_path, registry_root):
     settings = _runtime_settings(tmp_path, registry_root)
     recorded_popen: list = []
@@ -189,50 +254,6 @@ def test_boot_defaults_to_distro_binary_without_override(monkeypatch, tmp_path, 
 
     assert recorded_popen[0]["cmd"][0] == "/usr/bin/qemu-system-x86_64"
     assert runtime["qemu_version"] == qemu_versions.default_version()
-
-
-def test_uefi_isolates_boot_variables_and_preserves_them_on_restart(monkeypatch, tmp_path, registry_root):
-    settings = _runtime_settings(tmp_path, registry_root)
-    launches = []
-    _patch_runtime(monkeypatch, settings, launches)
-    firmware = tmp_path / "OVMF"
-    firmware.mkdir()
-    code = firmware / "OVMF_CODE_4M.fd"
-    code.write_bytes(b"firmware")
-    seed = firmware / "OVMF_VARS_4M.fd"
-    seed.write_bytes(b"factory")
-    monkeypatch.setattr("app.services.node_runtime_service._OVMF_DIR", firmware)
-    service = NodeRuntimeService()
-    lab = _lab_node({"firmware": "uefi"})
-    preview = service.qemu_command_preview(lab, 1)
-    assert any("<work-dir>/OVMF_VARS.fd" in t["token"] for t in preview["tokens"])
-    store = settings.TMP_DIR / lab["id"] / "1" / "OVMF_VARS.fd"
-    assert not store.exists()
-
-    service._start_qemu_node(lab, lab["nodes"]["1"])
-    cmd = launches[0]["cmd"]
-    assert f"if=pflash,unit=0,format=raw,readonly=on,file={code}" in cmd
-    assert f"if=pflash,unit=1,format=raw,file={store}" in cmd
-    assert store.read_bytes() == b"factory"
-    store.write_bytes(b"changed")
-    service._start_qemu_node(lab, lab["nodes"]["1"])
-    assert store.read_bytes() == b"changed"
-    assert seed.read_bytes() == b"factory"
-
-
-def test_missing_ovmf_blocks_only_uefi_nodes(monkeypatch, tmp_path, registry_root):
-    settings = _runtime_settings(tmp_path, registry_root)
-    launches = []
-    _patch_runtime(monkeypatch, settings, launches)
-    monkeypatch.setattr("app.services.node_runtime_service._OVMF_DIR", tmp_path / "absent")
-    service = NodeRuntimeService()
-    lab = _lab_node({"firmware": "uefi"})
-    with pytest.raises(NodeRuntimeError, match="ovmf-generic"):
-        service._start_qemu_node(lab, lab["nodes"]["1"])
-    assert not launches
-    lab = _lab_node({})
-    service._start_qemu_node(lab, lab["nodes"]["1"])
-    assert not any("if=pflash" in arg for arg in launches[0]["cmd"])
 
 
 def test_boot_missing_version_raises_typed_install_hint(monkeypatch, tmp_path, registry_root):
