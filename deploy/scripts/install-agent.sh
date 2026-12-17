@@ -72,7 +72,7 @@ fi
 packages=(
   ca-certificates sudo python3 python3-venv python3-dev build-essential
   docker.io dnsmasq-base nftables iproute2 tcpdump openssl
-  qemu-system-x86 qemu-utils
+  qemu-system-x86 qemu-utils ovmf-generic
   libc6-i386 lib32gcc-s1 lib32stdc++6 lib32z1
 )
 
