@@ -258,6 +258,7 @@ READABLE_TEMPLATES = {
     f"{_L}/snippets/runs",
     f"{_L}/snippets/runs/{{run_id}}",
     f"{_L}/topology",
+    f"{_L}/wireless",
     "/api/library/icons",
     "/api/library/images",
     "/api/library/snippets",
@@ -281,7 +282,7 @@ def test_the_assistant_readable_routes_are_pinned():
         template for method, template in api_tokens.REST_PAT_ROUTES if method == "GET" and not is_denied(template)
     }
     assert readable == READABLE_TEMPLATES
-    assert len(READABLE_TEMPLATES) == 58
+    assert len(READABLE_TEMPLATES) == 59
 
 
 def test_the_nvram_recovery_download_is_an_assistant_read():

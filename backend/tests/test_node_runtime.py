@@ -9,13 +9,14 @@ import os
 import secrets
 import subprocess
 import time
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlparse
 
 import psutil
 import pytest
+import yaml
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from httpx import ASGITransport, AsyncClient
@@ -313,6 +314,592 @@ def _mock_runtime_binaries(monkeypatch):
         "app.services.node_runtime_service.NodeRuntimeService._resolve_binary",
         staticmethod(lambda binary: binary),
     )
+
+
+@pytest.fixture()
+def wireless_qemu_lab(monkeypatch, patched_settings, sample_lab, tmp_path):
+    template_dir = tmp_path / "templates" / "qemu"
+    profile_dir = template_dir / "radio" / "wireless_profiles"
+    profile_dir.mkdir(parents=True)
+    (profile_dir / "sample@1.json").write_text(json.dumps({
+        "attachment": "ethernet",
+        "transport": "ethernet",
+        "receive": "fixed",
+        "default_frequency": 2412,
+        "codec": {
+            "kind": "ethernet", "format": "sample", "ethertype": 0x88B5,
+            "header_length": 14, "frequency": {"source": "endpoint"}, "check_beacon": False,
+        },
+        "roles": {
+            "ap": {
+                "inputs": ["ssid", "channel", "security", "psk"],
+                "seed": {"renderer": "files", "trigger": "ssid", "files": {"radio.cfg": "radio.in"}},
+            },
+        },
+    }), encoding="utf-8")
+    (profile_dir / "radio.in").write_text("ssid=${ssid}\nchannel=${channel}\nkey=${psk}\n", encoding="utf-8")
+    (template_dir / "radio.yml").write_text(
+        """type: qemu
+name: Radio Router
+cpu: 1
+ram: 512
+ethernet: 2
+console_type: telnet
+extras:
+  wireless_endpoints:
+    - id: radio0
+      profile: "builtin:vwifi-ath9k@1"
+      role: ap
+    - id: radioeth
+      profile: "template:sample@1"
+      role: ap
+      interface_index: 1
+capabilities:
+  machine: pc
+  hotplug: false
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        "app.services.template_service.get_settings",
+        lambda: SimpleNamespace(
+            TEMPLATES_DIR=template_dir.parent,
+            USER_TEMPLATES_DIR=None,
+            IMAGES_DIR=patched_settings.IMAGES_DIR,
+        ),
+    )
+    monkeypatch.setattr("app.services.runtime.wifi_seed.get_settings", lambda: patched_settings)
+    node = sample_lab["nodes"]["1"]
+    node.update(template="radio", extras={})
+    sample_lab["wireless_domains"] = [
+        {"id": "wlan", "name": "Wireless", "members": [{"node_id": 1, "endpoint": "radio0"}]}
+    ]
+    return sample_lab
+
+
+@pytest.fixture
+def wasm_qemu_lab(wireless_qemu_lab, tmp_path):
+    # Module with one memory page and zero-returning buffer and event exports.
+    module = bytes.fromhex(
+        "0061736d01000000010c026000017f60037f7f7f017f0303020001050401010101"
+        "071b03066d656d6f72790200066275666665720000056576656e740001"
+        "0a0b02040041000b040041000b"
+    )
+    qemu = tmp_path / "templates" / "qemu"
+    profiles = qemu / "radio" / "wireless_profiles"
+    (profiles / "radio.wasm").write_bytes(module)
+    (profiles / "serial@1.json").write_text(json.dumps({
+        "attachment": "virtio-serial", "transport": "wasm", "receive": "guest",
+        "codec": {"kind": "wasm", "module": "radio.wasm", "abi": 1, "ports": ["frames", "control"]},
+        "roles": {"ap": {
+            "inputs": ["ssid", "channel", "security", "psk"],
+            "seed": {"renderer": "files", "trigger": "ssid", "files": {"radio.cfg": "radio.in"}},
+        }},
+    }), encoding="utf-8")
+    template = qemu / "radio.yml"
+    declaration = yaml.safe_load(template.read_text(encoding="utf-8"))
+    declaration["extras"]["wireless_endpoints"].append(
+        {"id": "radio.main", "profile": "template:serial@1", "role": "ap"},
+    )
+    template.write_text(json.dumps(declaration), encoding="utf-8")
+    wireless_qemu_lab["wireless_domains"][0]["members"] = [
+        {"node_id": 1, "endpoint": "radio.main"},
+        {"node_id": 1, "endpoint": "radioeth"},
+    ]
+    return wireless_qemu_lab, module
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Wireless domain pinning requires POSIX filesystem semantics")
+def test_qemu_serial_launch_preserves_wired_and_seed_devices_and_persists_metadata_only(
+    wasm_qemu_lab, patched_settings, monkeypatch,
+):
+    from app.services.runtime import wifi_domain, wifi_seed
+
+    lab, module = wasm_qemu_lab
+    node = lab["nodes"]["1"]
+    node["extras"].update(qemu_options="-bios sample-bios.bin", disk_bus="sata")
+    lab["wireless_domains"][0]["members"][0].update(ssid="Sample", channel=6, security="wpa2", psk_saved=True)
+    monkeypatch.setattr("app.config.get_settings", lambda: patched_settings)
+    monkeypatch.setattr(node_runtime_module.host_net, "sandbox_mode", lambda: False)
+    monkeypatch.setattr(wifi_domain, "wireless_supported", lambda: True)
+    monkeypatch.setattr(wifi_domain, "_ensure_domain_running_locked", lambda lab_id, domain_id, *_args, **_kw: {
+        "lab_id": lab_id, "domain_id": domain_id, "ns": "test-rf", "ctrl_sock": "worker.sock",
+        "worker_pid": 321, "worker_create_time": 101.0, "server_pid": 322, "server_create_time": 102.0,
+    })
+    monkeypatch.setattr(wifi_domain, "_rpc", lambda *_args, **_kw: {"ok": True})
+    monkeypatch.setattr(wifi_domain, "sync_domains", lambda *_args: None)
+    _mock_runtime_binaries(monkeypatch)
+    _stub_host_net_for_qemu_start(monkeypatch)
+    monkeypatch.setattr(node_runtime_module.host_net, "link_set_nomaster", lambda *_: None)
+    run_qemu = _fake_subprocess_run_factory([])
+    which = wifi_seed.shutil.which
+
+    def run(cmd, **kwargs):
+        if cmd[0] == "test-genisoimage":
+            assert (Path(cmd[-1]) / "radio.cfg").read_text(encoding="utf-8") == (
+                "ssid=Sample\nchannel=6\nkey=sample-password\n"
+            )
+            Path(cmd[cmd.index("-o") + 1]).write_bytes(b"sample ISO")
+            return subprocess.CompletedProcess(cmd, 0)
+        return run_qemu(cmd, **kwargs)
+
+    monkeypatch.setattr(
+        wifi_seed.shutil, "which", lambda name: "test-genisoimage" if name == "genisoimage" else which(name),
+    )
+    monkeypatch.setattr(node_runtime_module.subprocess, "run", run)
+    popen = Mock(return_value=_FakeProcess(4321))
+    monkeypatch.setattr(node_runtime_module.subprocess, "Popen", popen)
+    monkeypatch.setattr(node_runtime_module.time, "sleep", lambda *_: None)
+    monkeypatch.setattr(node_runtime_module.psutil, "Process", lambda _: SimpleNamespace(create_time=lambda: 111.0))
+    monkeypatch.setattr(node_runtime_module.runtime_pids, "register", lambda *_: None)
+    monkeypatch.setattr(NodeRuntimeService, "_qmp_command", lambda *args: {})
+    monkeypatch.setattr(NodeRuntimeService, "_allocate_console_port", lambda *_: 15000)
+    monkeypatch.setattr(NodeRuntimeService, "_resolve_qemu_binary", lambda *_args, **_kw: "qemu-system-x86_64")
+    monkeypatch.setattr(node_runtime_module.qemu_versions, "default_version", lambda: "11.1.3")
+
+    service = NodeRuntimeService()
+    preview = service.qemu_command_preview(lab, 1)
+    runtime = service.start_node(lab, 1, wireless_secrets={"radio.main": "sample-password"})
+    radio = runtime["wireless"]
+    for argv, radio_dir, seed_dir in (
+        ([entry["token"] for entry in preview["tokens"]], Path("<work-dir>"), Path("<work-dir>")),
+        (popen.call_args.args[0], Path(radio["directory"]), Path(runtime["work_dir"])),
+    ):
+        assert argv[0] == "qemu-system-x86_64"
+        assert argv[argv.index("-bios") + 1] == "sample-bios.bin"
+        assert argv[argv.index("-cdrom") + 1] == str(seed_dir / "seed.iso")
+        assert "e1000,netdev=net0,mac=50:00:00:01:00:00" in argv
+        assert "e1000,netdev=net1,mac=50:00:00:01:00:01" in argv
+        assert f"stream,id=net1,server=on,addr.type=unix,addr.path={radio_dir / 'radioeth.sock'}" in argv
+        assert f"socket,id=nv-wlan-serial-1,path={radio_dir / 'radio.main.sock'},server=on,wait=off" in argv
+        assert f"socket,id=nv-wlan-serial-2,path={radio_dir / 'radio.main.sock.1'},server=on,wait=off" in argv
+        assert argv.index("ahci,id=ahci0,bus=pci.0,addr=0x10") < argv.index(
+            "virtio-serial-pci,id=nv-wlan-serial,max_ports=3"
+        )
+        assert not any("netdev=net2" in arg or arg.startswith("vwifi-ath9k,") for arg in argv)
+
+    digest = hashlib.sha256(module).hexdigest()
+    public_json = json.dumps(runtime)
+    persisted_json = (patched_settings.TMP_DIR / "node-runtime" / "lab-123-1.json").read_text(encoding="utf-8")
+    assert json.loads(persisted_json)["wireless"] == radio
+    assert all(value not in public_json and value not in persisted_json for value in ("_wasm", "sample-password"))
+    serial = next(ep for ep in radio["endpoints"] if ep["endpoint"] == "radio.main")
+    assert serial["codec"]["sha256"] == digest
+    assert "interface_index" not in serial
+
+
+@pytest.mark.parametrize("options", [
+    "-device virtserialport,name=frames",
+    "-chardev null,id=nv-wlan-serial-1",
+    "-serial chardev:nv-wlan-serial-1",
+    "-mon chardev=nv-wlan-serial-1,mode=readline",
+    "-global virtserialport.name=frames",
+    "-set chardev.nv-wlan-serial-1.path=elsewhere.sock",
+    "-readconfig sample.cfg",
+])
+def test_qemu_serial_conflicts_fail_preview_and_start_before_provisioning(
+    wasm_qemu_lab, patched_settings, options,
+):
+    lab, _ = wasm_qemu_lab
+    lab["wireless_domains"][0]["members"].pop()
+    node = lab["nodes"]["1"]
+    node["extras"]["qemu_options"] = options
+    service = NodeRuntimeService()
+
+    with pytest.raises(NodeRuntimeError, match="qemu_options.*wireless serial"):
+        service.qemu_command_preview(lab, 1)
+    with pytest.raises(NodeRuntimeError, match="qemu_options.*wireless serial"):
+        service._start_qemu_node(lab, node)
+    assert not (patched_settings.TMP_DIR / lab["id"] / "1").exists()
+
+
+def test_qemu_duplicate_profile_port_names_fail_preview_and_launch(wasm_qemu_lab, tmp_path):
+    lab, _ = wasm_qemu_lab
+    template = tmp_path / "templates" / "qemu" / "radio.yml"
+    declaration = json.loads(template.read_text(encoding="utf-8"))
+    declaration["extras"]["wireless_endpoints"].append(
+        {"id": "radio.spare", "profile": "template:serial@1", "role": "ap"},
+    )
+    template.write_text(json.dumps(declaration), encoding="utf-8")
+    lab["wireless_domains"][0]["members"].append({"node_id": 1, "endpoint": "radio.spare"})
+    service = NodeRuntimeService()
+
+    with pytest.raises(NodeRuntimeError, match="serial port.*reserved"):
+        service.qemu_command_preview(lab, 1)
+    with pytest.raises(NodeRuntimeError, match="serial port.*reserved"):
+        service._start_qemu_node(lab, lab["nodes"]["1"])
+
+
+def test_remote_qemu_preview_scopes_domains_without_losing_peers(wasm_qemu_lab, monkeypatch):
+    from app.services.cluster.registry import cluster_registry
+
+    lab, _ = wasm_qemu_lab
+    lab_id = lab["id"]
+    node = lab["nodes"]["1"]
+    node["extras"]["qemu_version"] = "11.1.3"
+    lab["nodes"].update({
+        "2": {**node, "id": 2, "firstmac": "50:00:00:02:00:00", "assigned_host_id": "old-host"},
+        "3": {**node, "id": 3, "template": "unavailable-on-compute", "firstmac": "50:00:00:03:00:00"},
+    })
+    domain = lab["wireless_domains"][0]
+    domain["members"][0]["psk"] = "transient-secret"
+    domain["members"].append({"node_id": 2, "endpoint": "radio.main", "clear_psk": True})
+    lab["wireless_domains"].append({
+        "id": "unrelated", "name": "Other", "members": [{"node_id": 3, "endpoint": "radio.main"}],
+    })
+    original = copy.deepcopy(lab)
+
+    monkeypatch.setattr(cluster_registry, "loaded", True)
+    monkeypatch.setattr(cluster_registry, "local_id", "controller")
+    monkeypatch.setattr(cluster_registry, "hosts", {"compute": {"id": "compute", "is_local": False}})
+    monkeypatch.setattr(cluster_registry, "placements", {
+        (lab_id, node_id): {
+            "lab_id": lab_id, "node_id": node_id, "state": "stopped", "data_host_id": host,
+        }
+        for node_id, host in ((1, "compute"), (2, "compute"), (3, "other-host"))
+    })
+    monkeypatch.setattr(node_runtime_module.host_net, "tap_name", lambda *_args: "sample-tap")
+    monkeypatch.setattr(NodeRuntimeService, "_resolve_qemu_binary", lambda *_args, **_kw: "qemu-system-x86_64")
+    observed = []
+
+    def preview_on_compute(name, query_lab_id, node_id, args):
+        assert (name, query_lab_id, node_id) == ("qemu_preview", lab_id, 1)
+        observed.append(args["lab"])
+        with monkeypatch.context() as worker:
+            worker.setattr(cluster_registry, "placements", {})
+            worker.setattr(cluster_registry, "local_id", "compute")
+            return cluster_registry.local_core.query(name, query_lab_id, node_id, args)
+
+    monkeypatch.setattr(cluster_registry, "agent_factory", lambda _host: SimpleNamespace(query=preview_on_compute))
+    preview = NodeRuntimeService().qemu_command_preview(lab, 1)
+
+    forwarded, = observed
+    selected, = forwarded["wireless_domains"]
+    assert selected["id"] == domain["id"]
+    assert selected["members"] == [
+        {"node_id": 1, "endpoint": "radio.main"},
+        {"node_id": 1, "endpoint": "radioeth"},
+        {"node_id": 2, "endpoint": "radio.main"},
+    ]
+    assert forwarded["nodes"]["2"]["assigned_host_id"] == "compute"
+    assert lab == original
+    assert any(item["token"].endswith(",name=control") for item in preview["tokens"])
+
+
+@pytest.fixture()
+def patched_vwifi(monkeypatch, tmp_path):
+    versions = node_runtime_module.qemu_versions
+    binary = tmp_path / "relative-pack/vwifi/bin/qemu-system-x86_64"
+    binary.parent.mkdir(parents=True)
+    binary.touch(mode=0o755)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        versions, "get_settings",
+        lambda: SimpleNamespace(QEMU_VERSIONS_ROOT="relative-pack", QEMU_BINARY="qemu-system-x86_64"),
+    )
+    monkeypatch.setattr(versions, "_cached_binary_version", lambda _: "10.2.1")
+    monkeypatch.setattr(versions, "_probe_vwifi", lambda *_: True)
+    data = tmp_path / "qemu-data"
+    data.mkdir()
+    bios = tmp_path / "bios-256k.bin"
+    bios.touch()
+    monkeypatch.setattr(versions, "VWIFI_QEMU_DATA", data)
+    monkeypatch.setattr(versions, "VWIFI_SEABIOS", bios)
+    return binary.resolve(), data, bios
+
+
+def test_qemu_native_radio_launch_matches_preview_without_replacing_wired_nics(
+    wireless_qemu_lab, patched_vwifi, monkeypatch, tmp_path
+):
+    from app.services.runtime import wifi_domain, wifi_seed
+
+    binary, data, bios = patched_vwifi
+    monkeypatch.setattr(node_runtime_module.qemu_versions, "vwifi_kvm_available", lambda: True)
+    lab = wireless_qemu_lab
+    node = lab["nodes"]["1"]
+    mac = wifi_seed.endpoint_mac(lab, 1, "radio0")
+    node["extras"].update(qemu_version="10.2.1", qemu_options="-machine type=pc")
+    radio_dir = tmp_path / "radio"
+    radio = {"directory": str(radio_dir), "endpoints": [{"endpoint": "radio0", "mac": mac}]}
+    monkeypatch.setattr(wifi_domain, "wireless_supported", lambda: True)
+    monkeypatch.setattr(wifi_domain, "join_domain", lambda *args, **kwargs: radio)
+    monkeypatch.setattr(wifi_domain, "sync_domains", lambda *args: None)
+    _mock_runtime_binaries(monkeypatch)
+    _stub_host_net_for_qemu_start(monkeypatch)
+    monkeypatch.setattr(node_runtime_module.host_net, "link_set_nomaster", lambda *_: None)
+    monkeypatch.setattr(node_runtime_module.subprocess, "run", _fake_subprocess_run_factory([]))
+    launches = []
+
+    def popen(argv, *, cwd, **kwargs):
+        launches.append((Path(argv[0]), cwd))
+        return _FakeProcess(4321)
+
+    monkeypatch.setattr(node_runtime_module.subprocess, "Popen", popen)
+    monkeypatch.setattr(node_runtime_module.time, "sleep", lambda *_: None)
+    monkeypatch.setattr(node_runtime_module.psutil, "Process", lambda _: SimpleNamespace(create_time=lambda: 111.0))
+    monkeypatch.setattr(node_runtime_module.runtime_pids, "register", lambda *_: None)
+    monkeypatch.setattr(NodeRuntimeService, "_qmp_command", lambda *args: {})
+    monkeypatch.setattr(NodeRuntimeService, "_allocate_console_port", lambda *_: 15000)
+
+    service = NodeRuntimeService()
+    preview = service.qemu_command_preview(lab, 1)
+    runtime = service._start_qemu_node(lab, node)
+    assert launches == [(binary, Path(runtime["work_dir"]))]
+    assert launches[0][1] != Path.cwd()
+    for result, argv, directory in (
+        (preview, [item["token"] for item in preview["tokens"]], Path("<work-dir>")),
+        (runtime, runtime["command"], radio_dir),
+    ):
+        assert result["qemu_binary"] == argv[0] == str(binary)
+        assert result["qemu_version"] == "10.2.1"
+        assert argv[argv.index("-machine") + 1] == "type=pc"
+        assert argv[argv.index("-accel") + 1] == "kvm"
+        assert argv[argv.index("-L") + 1] == str(data)
+        assert argv[argv.index("-bios") + 1] == str(bios)
+        assert f"socket,id=wifi-radio0,path={directory / 'radio0.sock'},server=on,wait=off" in argv
+        assert f"vwifi-ath9k,id=wifi-radio0,chardev=wifi-radio0,macaddr={mac},node_id=radio0" in argv
+        assert "e1000,netdev=net0,mac=50:00:00:01:00:00" in argv
+        assert "e1000,netdev=net1,mac=50:00:00:01:00:01" in argv
+        assert not any(value.startswith("stream,") for value in argv)
+
+
+@pytest.mark.parametrize(
+    ("extras", "accel", "error"),
+    [
+        ({"architecture": "aarch64"}, "kvm", "x86_64"),
+        ({"qemu_version": "10.2.0"}, "kvm", "10.2.1"),
+        ({}, "tcg", "KVM"),
+        ({"qemu_options": "-M pc,accel=tcg"}, "kvm", "KVM"),
+        ({"qemu_options": "-accel tcg"}, "kvm", "KVM"),
+        ({"qemu_options": "-machine microvm"}, "kvm", "PCI"),
+        ({"qemu_options": "-device vwifi-ath9k"}, "kvm", "qemu_options.*PCI"),
+        ({"qemu_options": "-chardev null,id=wifi-radio0"}, "kvm", "qemu_options.*PCI"),
+    ],
+)
+def test_qemu_native_radio_conflicts_fail_preview_and_launch_before_creating_resources(
+    wireless_qemu_lab, patched_vwifi, patched_settings, monkeypatch, extras, accel, error
+):
+    lab = wireless_qemu_lab
+    node = lab["nodes"]["1"]
+    node["extras"] = extras
+    monkeypatch.setattr(node_runtime_module.qemu_versions, "vwifi_kvm_available", lambda: accel == "kvm")
+    service = NodeRuntimeService()
+
+    with pytest.raises(NodeRuntimeError, match=error):
+        service.qemu_command_preview(lab, 1)
+    with pytest.raises(NodeRuntimeError, match=error):
+        service._start_qemu_node(lab, node)
+    assert not (patched_settings.TMP_DIR / lab["id"] / "1").exists()
+
+
+def test_qemu_native_radio_refuses_an_inaccessible_kvm_device_before_provisioning(
+    wireless_qemu_lab, patched_vwifi, patched_settings, monkeypatch, tmp_path
+):
+    from app.services import qemu_versions
+
+    kvm = tmp_path / "kvm"
+    kvm.touch()
+    monkeypatch.setattr(qemu_versions, "KVM_DEVICE", kvm)
+    monkeypatch.setattr(node_runtime_module.host_net, "sandbox_mode", lambda: False)
+    path_open = Path.open
+
+    def open_path(path, *args, **kwargs):
+        if path == kvm:
+            raise PermissionError("service cannot open KVM")
+        return path_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", open_path)
+    monkeypatch.setattr(
+        NodeRuntimeService, "_ensure_attachment_bridges", lambda *args: pytest.fail("Allocated a bridge")
+    )
+
+    assert qemu_versions.vwifi_available() is False
+    with pytest.raises(NodeRuntimeError, match="KVM"):
+        NodeRuntimeService().start_node(wireless_qemu_lab, 1)
+    assert not (patched_settings.TMP_DIR / wireless_qemu_lab["id"] / "1").exists()
+
+
+def test_qemu_worker_preflight_receives_members_before_provisioning(
+    wireless_qemu_lab, patched_settings, monkeypatch
+):
+    host_net = node_runtime_module.host_net
+    monkeypatch.setattr(host_net, "sandbox_mode", lambda: False)
+    lab = wireless_qemu_lab
+
+    def refuse_remote_profile(members):
+        assert [(member["endpoint"], member["role"], member["attachment"]) for member in members] == [
+            ("radio0", "ap", "vwifi-ath9k")
+        ]
+        raise NodeRuntimeError("Worker profile does not match")
+
+    with pytest.raises(NodeRuntimeError, match="Worker profile does not match"):
+        NodeRuntimeService().start_node(lab, 1, wireless_preflight=refuse_remote_profile)
+    assert not (patched_settings.TMP_DIR / lab["id"] / "1").exists()
+
+
+def test_qemu_template_with_unjoined_native_radio_uses_ordinary_emulator(
+    wireless_qemu_lab, monkeypatch
+):
+    wireless_qemu_lab["wireless_domains"] = []
+    _mock_runtime_binaries(monkeypatch)
+    _stub_host_net_for_qemu_start(monkeypatch)
+    monkeypatch.setattr(
+        node_runtime_module.qemu_versions, "resolve_vwifi_binary",
+        lambda: pytest.fail("Non-member node probed the dedicated emulator"),
+    )
+    monkeypatch.setattr(node_runtime_module.qemu_versions, "default_version", lambda: "11.1.3")
+
+    preview = NodeRuntimeService().qemu_command_preview(wireless_qemu_lab, 1)
+
+    assert preview["qemu_binary"] == "qemu-system-x86_64"
+    assert preview["qemu_version"] == "11.1.3"
+    assert not any("vwifi-ath9k" in item["token"] for item in preview["tokens"])
+
+
+def test_qemu_native_radio_never_falls_back_to_stock_or_requested_binary(
+    wireless_qemu_lab, patched_vwifi, monkeypatch
+):
+    monkeypatch.setattr(node_runtime_module.qemu_versions, "resolve_vwifi_binary", lambda: None)
+    monkeypatch.setattr(node_runtime_module.qemu_versions, "vwifi_kvm_available", lambda: True)
+    _mock_runtime_binaries(monkeypatch)
+    service = NodeRuntimeService()
+    node = wireless_qemu_lab["nodes"]["1"]
+    node["extras"]["qemu_version"] = "10.2.1"
+
+    with pytest.raises(NodeRuntimeError, match="managed vwifi-ath9k"):
+        service.qemu_command_preview(wireless_qemu_lab, 1)
+    with pytest.raises(NodeRuntimeError, match="managed vwifi-ath9k"):
+        service._start_qemu_node(wireless_qemu_lab, node)
+
+
+def test_qemu_native_radio_does_not_count_as_an_ethernet_slot_when_wired_ports_are_explicit(
+    wireless_qemu_lab, patched_vwifi, monkeypatch, patched_settings
+):
+    from app.services import host_net
+
+    monkeypatch.setattr(node_runtime_module.qemu_versions, "vwifi_kvm_available", lambda: True)
+    node = wireless_qemu_lab["nodes"]["1"]
+    node.update(ethernet=13, extras={"disk_bus": "sata"})
+    (patched_settings.IMAGES_DIR / "qemu/router-image/hda.qcow2").rename(
+        patched_settings.IMAGES_DIR / "qemu/router-image/sataa.qcow2"
+    )
+    monkeypatch.setattr(host_net, "tap_name", lambda _lab, _node, index: f"tap{index}")
+    argv = [entry["token"] for entry in NodeRuntimeService().qemu_command_preview(wireless_qemu_lab, 1)["tokens"]]
+
+    assert not any("netdev=net13," in arg for arg in argv)
+    radio_index = next(index for index, arg in enumerate(argv) if arg.startswith("vwifi-ath9k,"))
+    assert argv.index("ahci,id=ahci0,bus=pci.0") > radio_index
+    assert "ahci,id=ahci0,bus=pci.0,addr=0x10" not in argv
+
+
+@pytest.mark.parametrize(
+    ("iface", "extras", "error"),
+    [
+        ({"extras": {"uplink": True}}, {}, "cannot use uplink"),
+        ({"network_id": 7}, {}, "cannot be wired"),
+        ({}, {"port_forwards": [{"interface_index": 1, "target_port": 8080}]}, "wireless-reserved"),
+    ],
+)
+def test_qemu_wireless_ethernet_reservation_rejects_uplink_wired_and_forward_conflicts(
+    wireless_qemu_lab, patched_settings, monkeypatch, iface, extras, error
+):
+    lab = wireless_qemu_lab
+    lab["wireless_domains"][0]["members"][0]["endpoint"] = "radioeth"
+    node = lab["nodes"]["1"]
+    node["interfaces"] = [{"index": 0}, {"index": 1, **iface}]
+    node["extras"] = extras
+    _mock_runtime_binaries(monkeypatch)
+    service = NodeRuntimeService()
+
+    with pytest.raises(NodeRuntimeError, match=error):
+        service.qemu_command_preview(lab, 1)
+    with pytest.raises(NodeRuntimeError, match=error):
+        service._start_qemu_node(lab, node)
+    assert not (patched_settings.TMP_DIR / lab["id"] / "1").exists()
+
+
+@pytest.mark.parametrize(
+    ("condition", "error"),
+    [
+        ("old_helper", "Wireless simulation"),
+        ("unmanaged_iso", "seed.iso"),
+        ("empty_remote_scope", "Wireless PSK"),
+    ],
+)
+def test_qemu_wireless_start_rejects_preflight_failures_before_provisioning(
+    wireless_qemu_lab, patched_settings, monkeypatch, condition, error
+):
+    from app.services import wireless
+    from app.services.runtime import wifi_domain
+
+    lab = wireless_qemu_lab
+    lab["wireless_domains"][0]["members"] = [
+        {
+            "node_id": 1, "endpoint": "radioeth", "ssid": "Lab", "channel": 6,
+            "security": "wpa2", "psk_saved": True,
+        }
+    ]
+    work_dir = patched_settings.TMP_DIR / lab["id"] / "1"
+    if condition == "unmanaged_iso":
+        work_dir.mkdir(parents=True)
+        (work_dir / "seed.iso").write_bytes(b"user ISO")
+    _mock_runtime_binaries(monkeypatch)
+    host_net = node_runtime_module.host_net
+    monkeypatch.setattr(host_net, "sandbox_mode", lambda: False)
+    protocol = "wifi-v1" if condition == "old_helper" else "wifi-nova-v1"
+
+    def invoke(verb, *args):
+        assert verb == "wifi-domain-capability"
+        return subprocess.CompletedProcess([verb], 0, protocol, "")
+
+    monkeypatch.setattr(host_net, "_invoke_helper", invoke)
+    vault_reads = []
+
+    def local_key(*args):
+        vault_reads.append(args)
+        return "local-password"
+
+    monkeypatch.setattr(wireless, "get_psk", local_key)
+    monkeypatch.setattr(
+        NodeRuntimeService, "_ensure_attachment_bridges", lambda *args: pytest.fail("Allocated a bridge")
+    )
+    monkeypatch.setattr(
+        NodeRuntimeService, "_ensure_qemu_overlays", lambda *args: pytest.fail("Allocated an overlay")
+    )
+    monkeypatch.setattr(wifi_domain, "join_domain", lambda *args, **kwargs: pytest.fail("Joined a domain"))
+
+    scope = {} if condition == "empty_remote_scope" else None
+    with pytest.raises(NodeRuntimeError, match=error):
+        NodeRuntimeService().start_node(lab, 1, wireless_secrets=scope)
+    if condition == "unmanaged_iso":
+        assert list(work_dir.iterdir()) == [work_dir / "seed.iso"]
+        assert (work_dir / "seed.iso").read_bytes() == b"user ISO"
+    else:
+        assert not work_dir.exists()
+    assert vault_reads == []
+
+
+def test_qemu_wireless_seed_preview_refuses_an_unmanaged_seed_file(
+    wireless_qemu_lab, patched_settings, _us203_instance_id
+):
+    lab = wireless_qemu_lab
+    lab["wireless_domains"][0]["members"] = [
+        {"node_id": 1, "endpoint": "radioeth", "ssid": "Lab", "channel": 6, "security": "wpa2"}
+    ]
+    service = NodeRuntimeService()
+    argv = [entry["token"] for entry in service.qemu_command_preview(lab, 1)["tokens"]]
+    assert f"stream,id=net1,server=on,addr.type=unix,addr.path={Path('<work-dir>') / 'radioeth.sock'}" in argv
+    assert str(Path("<work-dir>") / "seed.iso") in argv
+
+    work_dir = patched_settings.TMP_DIR / lab["id"] / "1"
+    assert not work_dir.exists()
+    work_dir.mkdir(parents=True)
+    user_seed = work_dir / "seed.iso"
+    user_seed.write_bytes(b"user ISO")
+
+    with pytest.raises(NodeRuntimeError, match="seed.iso"):
+        service.qemu_command_preview(lab, 1)
+    assert user_seed.read_bytes() == b"user ISO"
 
 
 def test_resolve_qemu_machine_uses_inferred_q35_defaults_when_template_omits_capabilities(
@@ -4494,7 +5081,7 @@ async def test_concurrent_starts_reserve_primary_and_secondary_console_ports(mon
     monkeypatch.setattr(service, "_port_available", lambda port, bind_host, protocol="tcp": True)
     monkeypatch.setattr(service, "_reconcile_docker_node_runtime", lambda *_: None)
 
-    def start_fixture(data, node):
+    def start_fixture(data, node, *, wireless_secrets=None):
         primary = service._allocate_console_port("telnet")
         secondary = service._allocate_console_port("vnc") if node["id"] == 1 else None
         # Neither listener has bound yet, so an OS-only probe sees the same
@@ -4525,7 +5112,7 @@ def test_failed_start_releases_its_console_port_reservation(monkeypatch, patched
     monkeypatch.setattr("app.services.node_runtime_service._console_port_range", lambda mode: (19500, 19501))
     monkeypatch.setattr(service, "_port_available", lambda port, bind_host, protocol="tcp": True)
 
-    def start_fixture(data, node):
+    def start_fixture(data, node, *, wireless_secrets=None):
         port = service._allocate_console_port("telnet")
         chosen.append(port)
         if len(chosen) == 1:

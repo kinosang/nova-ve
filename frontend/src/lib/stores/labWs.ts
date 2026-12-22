@@ -39,7 +39,13 @@
 import { readable, writable, type Readable } from 'svelte/store';
 
 import type { WsClient, WsMessage } from '$lib/services/wsClient';
-import type { Link, LinkReconciliation, LiveMacState } from '$lib/types';
+import type {
+  Link,
+  LinkReconciliation,
+  LiveMacState,
+  WirelessDomain,
+  WirelessEndpointStatus,
+} from '$lib/types';
 
 export type { LinkReconciliation };
 
@@ -55,6 +61,13 @@ export type LinkChangeEvent =
   | { kind: 'created'; link: Link }
   | { kind: 'deleted'; link_id: string }
   | { kind: 'patched'; link: Link };
+
+export interface WirelessUpdateEvent {
+  wireless_domains?: WirelessDomain[];
+  revision?: number;
+  status?: Record<string, WirelessEndpointStatus>;
+  wireless_status?: Record<string, WirelessEndpointStatus>;
+}
 
 export type LabWsStores = {
   liveMacs: Readable<Record<string, LiveMacState>>;
@@ -81,6 +94,7 @@ export type LabWsStores = {
    * (assigned → images → running / failed).
    */
   onNodeRuntime: (cb: (event: NodeRuntimeEvent) => void) => () => void;
+  onWirelessUpdate: (cb: (event: WirelessUpdateEvent) => void) => () => void;
   connected: Readable<boolean>;
 };
 
@@ -436,6 +450,46 @@ export function createLabWsStores(client: WsClient): LabWsStores {
     applyNetworkRuntimeEvent(msg.payload as Partial<NetworkRuntimeEvent>);
   });
 
+  const wirelessListeners = new Set<(event: WirelessUpdateEvent) => void>();
+  const emitWirelessUpdate = (event: WirelessUpdateEvent) => {
+    for (const listener of wirelessListeners) {
+      try {
+        listener(event);
+      } catch (err) {
+        // eslint-disable-next-line no-console
+        console.error('labWs.onWirelessUpdate listener threw', err);
+      }
+    }
+  };
+
+  client.on('wireless_updated', (msg: WsMessage) => {
+    if (!isObject(msg.payload)) return;
+    const payload = msg.payload as Partial<WirelessUpdateEvent>;
+    const event: WirelessUpdateEvent = {};
+    if (Array.isArray(payload.wireless_domains)) {
+      event.wireless_domains = payload.wireless_domains;
+    }
+    if (typeof payload.revision === 'number') {
+      event.revision = payload.revision;
+    }
+    if (isObject(payload.status)) {
+      event.status = payload.status;
+    }
+    if (event.wireless_domains || event.status || typeof event.revision === 'number') {
+      emitWirelessUpdate(event);
+    }
+  });
+
+  client.on('layout_updated', (msg: WsMessage) => {
+    if (!isObject(msg.payload)) return;
+    const payload = msg.payload as Partial<WirelessUpdateEvent>;
+    if (!isObject(payload.wireless_status)) return;
+    emitWirelessUpdate({
+      wireless_status: payload.wireless_status,
+      ...(typeof msg.rev === 'number' ? { revision: msg.rev } : {}),
+    });
+  });
+
   // US-404: declared link with no matching kernel veth/TAP → red dashed overlay.
   // MEDIUM-3: producer-side gen-token gate + epoch defense-in-depth.
   client.on('link_divergent', (msg: WsMessage) => {
@@ -521,6 +575,12 @@ export function createLabWsStores(client: WsClient): LabWsStores {
       nodeRuntimeListeners.add(cb);
       return () => {
         nodeRuntimeListeners.delete(cb);
+      };
+    },
+    onWirelessUpdate(cb: (event: WirelessUpdateEvent) => void) {
+      wirelessListeners.add(cb);
+      return () => {
+        wirelessListeners.delete(cb);
       };
     },
     connected,

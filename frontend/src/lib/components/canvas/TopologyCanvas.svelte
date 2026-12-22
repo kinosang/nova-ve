@@ -183,6 +183,8 @@
     // implicit-bridge halves) deliver one event per link_id.
     'link-change': LinkChangeEvent;
     'snapshot-needed': void;
+    'open-wireless': { nodeId: number; endpoint?: string };
+    'lock-change': { locked: boolean };
   }>();
 
   const nodeTypes = {
@@ -312,24 +314,43 @@
       return result;
     },
     onApplied: (result) => {
-      if (!canvasDestroyed && $labState.labId === labId) adoptRevision(result);
+      const payload = result as {
+        revision?: unknown;
+        data?: { wireless_status?: Record<string, import('$lib/types').WirelessEndpointStatus> };
+      } | null;
+      const revision = payload?.revision;
+      if (typeof revision === 'number') layoutRevision = Math.max(layoutRevision ?? revision, revision);
+      if (!canvasDestroyed && $labState.labId === labId) {
+        const current = adoptRevision(result);
+        const pendingIds = Array.from(layoutDebouncer.pendingPositionIds().nodeIds);
+        labState.setLayoutPending(pendingIds, null);
+        if (!current) return;
+        if (payload?.data?.wireless_status) {
+          labState.setWirelessStatus(
+            payload.data.wireless_status,
+            typeof revision === 'number' ? revision : undefined
+          );
+        }
+      }
     },
     onError: (err) => {
       if (canvasDestroyed || $labState.labId !== labId) return;
       if (err instanceof ApiError && err.reason === 'lab_identity_changed') {
         layoutDebouncer.cancel();
         pendingMoves.clear();
+        labState.setLayoutPending([], null);
         showHistoryConflict();
         return;
       }
+      const pendingIds = Array.from(layoutDebouncer.pendingPositionIds().nodeIds);
       if (err instanceof LayoutConflictError || historyConflict(err)) {
-        // Ordinary layout writes retain the existing reconcile-and-retry
-        // path. Their rejected revision cannot contribute to history.
+        labState.setLayoutPending(pendingIds, null);
         toastStore.push('Lab changed in another session — reloading latest state.', 'error');
         dispatchCanvasChange('layout-conflict');
         return;
       }
       const message = err instanceof Error ? err.message : 'Layout save failed';
+      labState.setLayoutPending(pendingIds, message);
       toastStore.push(message, 'error');
     },
   });
@@ -693,6 +714,7 @@
   let hostNames: ReadonlyMap<string, string> = new Map();
   /** #436: trailing-edge throttle for cluster-runtime-driven re-snapshots. */
   let runtimeResnapshotTimer: ReturnType<typeof setTimeout> | null = null;
+
   $: if (iolExportLabId !== labId) {
     iolExportLabId = labId;
     cancelIolExports();
@@ -1057,6 +1079,16 @@
     const current = $labState.nodes[String(nodeId)];
     if (!current || !isEligibleForLabAction(current, action)) return;
     void handleNodeAction(action, `node${nodeId}`);
+  }
+
+  export function selectNodesById(nodeIds: number[]): void {
+    const targets = new Set(nodeIds.map((id) => `node${id}`));
+    nodesStore.update((current) =>
+      current.map((flowNode) => ({
+        ...flowNode,
+        selected: targets.has(flowNode.id),
+      }))
+    );
   }
 
   function closeMenu() {
@@ -1494,6 +1526,7 @@
 
   function toggleCanvasLock() {
     canvasLocked = !canvasLocked;
+    dispatch('lock-change', { locked: canvasLocked });
     closeMenu();
     closeAddMenu();
   }
@@ -1775,6 +1808,7 @@
     pendingMoves.set(`${decoded.type}:${decoded.id}`, gesture);
     if (decoded.type === 'node') layoutDebouncer.pushNodePosition(decoded.id, left, top);
     else layoutDebouncer.pushNetworkPosition(decoded.id, left, top);
+    labState.setLayoutPending(Array.from(layoutDebouncer.pendingPositionIds().nodeIds), null);
   }
 
   const heldNudgeKeys = new Set<string>();
@@ -2560,6 +2594,7 @@
   onMount(() => {
     const flush = () => { void layoutDebouncer.flush(); };
     if (typeof window === 'undefined') return flush;
+    let removeWirelessUpdate: (() => void) | null = null;
     return mountCanvasConnections(window, {
       labId,
       handleWindowMouseMove,
@@ -2569,7 +2604,26 @@
       handleWindowBlur: releaseHeldNudges,
       handleBeforeUnload: handleBeforeUnloadFlush,
       flush,
-      connectStores: (stores) => { labWsStores = stores; },
+      connectStores: (stores) => {
+        removeWirelessUpdate?.();
+        removeWirelessUpdate = null;
+        labWsStores = stores;
+        if (stores) {
+          removeWirelessUpdate = stores.onWirelessUpdate?.((event) => {
+            if (canvasDestroyed || ($labState.labId && $labState.labId !== labId)) return;
+            if (event.wireless_domains || event.status) {
+              labState.setWirelessSnapshot({
+                wireless_domains: event.wireless_domains,
+                revision: event.revision,
+                status: event.status,
+              });
+            }
+            if (event.wireless_status) {
+              labState.setWirelessStatus(event.wireless_status, event.revision);
+            }
+          }) ?? null;
+        }
+      },
       requestSnapshot: () => dispatch('snapshot-needed'),
       refreshCatalog: () => catalogLoader?.refresh(),
       publishFlowState,
@@ -3000,6 +3054,11 @@
       on:cancel={() => {
         nodeModalOpen = false;
         nodeModalNode = null;
+      }}
+      on:open-wireless={(event) => {
+        nodeModalOpen = false;
+        nodeModalNode = null;
+        dispatch('open-wireless', event.detail);
       }}
       on:submit={handleNodeModalSubmit}
     />

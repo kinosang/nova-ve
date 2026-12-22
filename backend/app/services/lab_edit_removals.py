@@ -310,12 +310,15 @@ def remove(removals: EditRemovals, candidate: dict, live: dict) -> dict:
     keep_ids_retired(candidate)
     removed["links"] = _remove_links(removals, candidate, live)
     seen: set[int] = set()
+    from app.services import wireless
+
     for index, spec in enumerate(removals.nodes):
         path = f"remove.nodes[{index}]"
         record = _named(candidate, "node", spec.node_id, spec.name, path, seen)
         _check_never_materialised(live, spec.node_id, record, path)
         _refuse_attached(candidate, "node", spec.node_id, path)
         del candidate["nodes"][str(spec.node_id)]
+        wireless.remove_node_memberships(candidate, spec.node_id)
         removed["nodes"].append({"id": spec.node_id, "name": spec.name})
     seen = set()
     for index, spec in enumerate(removals.networks):

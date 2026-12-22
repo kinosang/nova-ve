@@ -1,0 +1,10 @@
+{
+  "attachment": "vwifi-ath9k",
+  "transport": "vwifi-ath9k",
+  "receive": "guest",
+  "codec": {"kind": "vwifi"},
+  "roles": {
+    "ap": {"inputs": [], "seed": {"renderer": "none"}},
+    "sta": {"inputs": [], "seed": {"renderer": "none"}}
+  }
+}

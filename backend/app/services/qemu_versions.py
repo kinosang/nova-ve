@@ -16,13 +16,22 @@ anything here.
 from __future__ import annotations
 
 import functools
+import os
 import re
+import stat
 import subprocess
 from pathlib import Path
 
 from app.config import get_settings
 
 _VERSION_DIR_RE = re.compile(r"^[0-9]+(\.[0-9]+)+$")
+VWIFI_VERSION = "10.2.1"
+KVM_DEVICE = Path("/dev/kvm")
+VWIFI_QEMU_DATA = Path("/usr/share/qemu")
+VWIFI_SEABIOS = Path("/usr/share/seabios/bios-256k.bin")
+_VWIFI_PROPERTIES = {"chardev": "str", "macaddr": "str", "node_id": "str"}
+_KVM_GET_API_VERSION = 0xAE00
+_KVM_API_VERSION = 12
 
 
 def _version_sort_key(version: str) -> tuple[int, ...]:
@@ -65,15 +74,68 @@ def resolve_version_binary(version: str, arch: str = "x86_64") -> Path | None:
     Returns ``None`` when the version is not installed (the caller turns
     that into the typed boot error — never a bare FileNotFoundError).
     """
-    if not version:
+    if not _VERSION_DIR_RE.fullmatch(version):
         return None
     binary = version_binary(version, arch)
     return binary if binary.is_file() else None
 
 
+def vwifi_binary_path() -> Path:
+    return _versions_root() / "vwifi" / "bin" / "qemu-system-x86_64"
+
+
+@functools.lru_cache(maxsize=8)
+def _probe_vwifi(binary: Path, _file_identity: tuple[int, ...]) -> bool:
+    if _binary_version(str(binary)) != VWIFI_VERSION:
+        return False
+    try:
+        out = subprocess.run(
+            [str(binary), "-device", "vwifi-ath9k,help"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    properties = dict(re.findall(r"^[ \t]+([\w-]+)=<([^>]+)>", out.stdout + "\n" + out.stderr, re.MULTILINE))
+    return _VWIFI_PROPERTIES.items() <= properties.items()
+
+
+def resolve_vwifi_binary() -> Path | None:
+    """Resolve the dedicated executable only when its version and radio ABI match."""
+    try:
+        binary = vwifi_binary_path().resolve(strict=True)
+        info = binary.stat()
+    except (OSError, RuntimeError):
+        return None
+    if not stat.S_ISREG(info.st_mode) or not os.access(binary, os.X_OK):
+        return None
+    identity = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size)
+    return binary if _probe_vwifi(binary, identity) else None
+
+
+def vwifi_kvm_available() -> bool:
+    try:
+        with KVM_DEVICE.open("r+b", buffering=0) as device:
+            from fcntl import ioctl
+
+            return ioctl(device, _KVM_GET_API_VERSION) == _KVM_API_VERSION
+    except (ImportError, OSError):
+        return False
+
+
+def vwifi_available() -> bool:
+    return vwifi_kvm_available() and resolve_vwifi_binary() is not None
+
+
 @functools.lru_cache(maxsize=8)
 def _cached_binary_version(binary: str) -> str:
     """Parse ``<binary> --version`` once per binary path."""
+    return _binary_version(binary)
+
+
+def _binary_version(binary: str) -> str:
     try:
         out = subprocess.run(
             [binary, "--version"],

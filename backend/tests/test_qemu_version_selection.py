@@ -12,6 +12,7 @@ Covers the four plumbing surfaces:
    dropdown options (dynamic, installed versions first-class).
 """
 
+import subprocess
 from types import SimpleNamespace
 
 import pytest
@@ -91,6 +92,64 @@ def test_catalog_shape(registry_root, monkeypatch):
     }
     assert [entry["version"] for entry in payload["versions"]] == ["4.1.0", "11.1.3"]
     assert payload["versions"][0]["binary"].endswith("/4.1.0/bin/qemu-system-x86_64")
+
+
+@pytest.fixture()
+def vwifi_binary(registry_root, monkeypatch):
+    binary = registry_root / "vwifi" / "bin" / "qemu-system-x86_64"
+    binary.parent.mkdir(parents=True)
+    binary.touch(mode=0o755)
+    monkeypatch.setattr(qemu_versions, "vwifi_kvm_available", lambda: True)
+    return binary
+
+
+_VWIFI_DEVICE_HELP = (
+    "vwifi-ath9k options:\n"
+    "  chardev=<str>\n"
+    "  macaddr=<str>\n"
+    "  node_id=<str>\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("version", "device_help", "available"),
+    [
+        ("10.2.1", _VWIFI_DEVICE_HELP, True),
+        ("10.2.2", _VWIFI_DEVICE_HELP, False),
+        ("10.2.1", _VWIFI_DEVICE_HELP.replace("  chardev=<str>\n", ""), False),
+        ("10.2.1", _VWIFI_DEVICE_HELP.replace("  macaddr=<str>\n", ""), False),
+        ("10.2.1", _VWIFI_DEVICE_HELP.replace("  node_id=<str>\n", ""), False),
+        ("10.2.1", _VWIFI_DEVICE_HELP.replace("node_id=<str>", "node-id=<str>"), False),
+        ("10.2.1", _VWIFI_DEVICE_HELP.replace("chardev=<str>", "chardev=<bool>"), False),
+        ("10.2.1", _VWIFI_DEVICE_HELP.replace("macaddr=<str>", "macaddr=<uint32>"), False),
+        ("10.2.1", _VWIFI_DEVICE_HELP.replace("node_id=<str>", "node_id=<uint32>"), False),
+    ],
+)
+def test_vwifi_capability_requires_pinned_release_and_native_device_properties(
+    vwifi_binary, monkeypatch, version, device_help, available
+):
+    def probe(argv, **kwargs):
+        if argv == [str(vwifi_binary), "--version"]:
+            return subprocess.CompletedProcess(argv, 0, f"QEMU emulator version {version}\n", "")
+        if argv == [str(vwifi_binary), "-device", "vwifi-ath9k,help"]:
+            return subprocess.CompletedProcess(argv, 0, device_help, "")
+        pytest.fail(f"Unexpected QEMU probe: {argv}")
+
+    monkeypatch.setattr(qemu_versions.subprocess, "run", probe)
+    assert qemu_versions.vwifi_available() is available
+    assert qemu_versions.installed_versions() == ["4.1.0", "11.1.3"]
+    assert qemu_versions.resolve_version_binary("vwifi") is None
+
+
+def test_vwifi_capability_disappears_when_dedicated_binary_is_removed(vwifi_binary, monkeypatch):
+    def probe(argv, **kwargs):
+        output = "QEMU emulator version 10.2.1\n" if argv[-1] == "--version" else _VWIFI_DEVICE_HELP
+        return subprocess.CompletedProcess(argv, 0, output, "")
+
+    monkeypatch.setattr(qemu_versions.subprocess, "run", probe)
+    assert qemu_versions.vwifi_available() is True
+    vwifi_binary.unlink()
+    assert qemu_versions.vwifi_available() is False
 
 
 # ---- 2. boot-path resolution ------------------------------------------------

@@ -85,7 +85,7 @@ def quota_env(tmp_path, monkeypatch):
     def is_alive(runtime):
         return runtime.get("pid") in live_pids
 
-    def start_qemu(self, lab_data, node):
+    def start_qemu(self, lab_data, node, *, wireless_secrets=None):
         nonlocal next_pid
         next_pid += 1
         attempts.append((lab_data["id"], node["id"]))
@@ -254,7 +254,7 @@ async def test_failed_launch_does_not_consume_quota_and_retry_succeeds(quota_env
     _add_lab(env, "Shared/retry.json", "lab-retry", "owner", _node())
     calls = 0
 
-    def fail_then_start(self, lab_data, node):
+    def fail_then_start(self, lab_data, node, *, wireless_secrets=None):
         nonlocal calls
         calls += 1
         if calls == 1:
@@ -299,7 +299,7 @@ async def test_same_owner_cross_lab_admission_is_atomic_but_other_owner_progress
     release_alpha = threading.Event()
     alpha_second_attempted = threading.Event()
 
-    def controlled_start(self, lab_data, node):
+    def controlled_start(self, lab_data, node, *, wireless_secrets=None):
         lab_id = lab_data["id"]
         if lab_id == "alpha-two":
             alpha_second_attempted.set()

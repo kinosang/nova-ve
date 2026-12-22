@@ -82,6 +82,12 @@ not_an_agent() {
   exit 1
 }
 
+builtin_profile=backend/wireless_profiles/vwifi-ath9k@1.json
+if [[ ! -f "${REPO_ROOT}/${builtin_profile}" ]]; then
+  echo "The release checkout lacks ${builtin_profile}." >&2
+  exit 1
+fi
+
 if [[ "${upgrade}" -eq 1 ]]; then
   if [[ "${REPO_ROOT}" == "${AGENT_ROOT}" ]]; then
     not_an_agent "run the installer from a checkout of the new release, not from ${AGENT_ROOT}."
@@ -175,9 +181,10 @@ fi
 # but cannot change them.
 install -d -o root -g root -m 0755 /opt/nova-ve "${AGENT_ROOT}" "${BIN_DIR}" /etc/nova-ve
 if [[ "${REPO_ROOT}" != "${AGENT_ROOT}" ]]; then
-  rm -rf -- "${AGENT_ROOT}/backend/app" "${AGENT_ROOT}/backend/templates" "${AGENT_ROOT}/deploy"
+  rm -rf -- "${AGENT_ROOT}/backend/app" "${AGENT_ROOT}/backend/templates" \
+    "${AGENT_ROOT}/backend/wireless_profiles" "${AGENT_ROOT}/deploy"
   tar -C "${REPO_ROOT}" --exclude=.venv --exclude=__pycache__ --exclude=.env \
-    -cf - backend/app backend/templates backend/requirements.txt deploy |
+    -cf - backend/app backend/templates "${builtin_profile}" backend/requirements.txt deploy |
     tar -C "${AGENT_ROOT}" --no-same-owner -xf -
   chmod -R a+rX,go-w "${AGENT_ROOT}"
 fi

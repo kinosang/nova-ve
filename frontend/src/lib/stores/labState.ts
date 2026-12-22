@@ -18,7 +18,18 @@
  */
 
 import { get, writable } from 'svelte/store';
-import type { LabDefaults, LabMeta, Link, NetworkData, NodeData, TopologyLink } from '$lib/types';
+import type {
+  LabDefaults,
+  LabMeta,
+  Link,
+  NetworkData,
+  NodeData,
+  TopologyLink,
+  WirelessDomain,
+  WirelessEndpoint,
+  WirelessEndpointStatus,
+  WirelessSnapshot,
+} from '$lib/types';
 
 export interface LabEditorState {
   labId: string | null;
@@ -34,6 +45,14 @@ export interface LabEditorState {
    * (e.g. before the first loadLab); updated directly from PUT responses.
    */
   revision: number | null;
+  wirelessRevision: number | null;
+  wirelessDomains: WirelessDomain[];
+  wirelessAvailable: Record<string, WirelessEndpoint[]>;
+  wirelessStatus: Record<string, WirelessEndpointStatus>;
+  selectedWirelessDomainId: string | null;
+  wirelessSyncTargetRevision: number | null;
+  pendingLayoutNodeIds: number[];
+  layoutSaveError: string | null;
 }
 
 /** Server snapshot to adopt wholesale (from loadLab's parallel GETs). */
@@ -45,6 +64,9 @@ export interface LabSnapshot {
   links: Link[];
   /** When omitted, keep the current layout defaults. */
   defaults?: LabDefaults;
+  wirelessDomains?: WirelessDomain[];
+  wirelessAvailable?: Record<string, WirelessEndpoint[]>;
+  wirelessStatus?: Record<string, WirelessEndpointStatus>;
 }
 
 export interface LabStatePositionPreserve {
@@ -64,7 +86,26 @@ function emptyState(): LabEditorState {
     links: [],
     defaults: { link_style: 'orthogonal' },
     revision: null,
+    wirelessRevision: null,
+    wirelessDomains: [],
+    wirelessAvailable: {},
+    wirelessStatus: {},
+    selectedWirelessDomainId: null,
+    wirelessSyncTargetRevision: null,
+    pendingLayoutNodeIds: [],
+    layoutSaveError: null,
   };
+}
+
+
+function nextSelectedDomainId(
+  domains: WirelessDomain[],
+  currentId: string | null
+): string | null {
+  if (currentId && domains.some((domain) => domain.id === currentId)) {
+    return currentId;
+  }
+  return domains[0]?.id ?? null;
 }
 
 /**
@@ -190,7 +231,13 @@ function createLabState() {
 
     /** Bind the store to a lab (page mount / route change). */
     setLabId(labId: string): void {
-      store.update((state) => (state.labId === labId ? state : { ...state, labId }));
+      store.update((state) => {
+        if (state.labId === labId) return state;
+        if (state.labId !== null) {
+          return { ...emptyState(), labId };
+        }
+        return { ...state, labId };
+      });
     },
 
     setMeta(meta: LabMeta | null): void {
@@ -284,19 +331,60 @@ function createLabState() {
      * current state; everything else is incoming-authoritative.
      */
     applySnapshot(snapshot: LabSnapshot, preserve: LabStatePositionPreserve = {}): void {
-      store.update((state) => ({
-        ...state,
-        meta: snapshot.meta !== undefined ? snapshot.meta : state.meta,
-        revision:
+      store.update((state) => {
+        const nextDomains =
+          snapshot.wirelessDomains !== undefined
+            ? snapshot.wirelessDomains
+            : snapshot.meta && Array.isArray(snapshot.meta.wireless_domains)
+              ? snapshot.meta.wireless_domains
+              : state.wirelessDomains;
+        const nextRevision =
           snapshot.meta && typeof snapshot.meta.revision === 'number'
             ? snapshot.meta.revision
-            : state.revision,
-        nodes: preservePositions(normalizeNodes(snapshot.nodes), state.nodes, preserve.nodeIds),
-        networks: preservePositions(snapshot.networks, state.networks, preserve.networkIds),
-        topology: snapshot.topology,
-        links: snapshot.links,
-        defaults: snapshot.defaults !== undefined ? snapshot.defaults : state.defaults,
-      }));
+            : state.revision;
+        const nextStatus =
+          snapshot.wirelessStatus !== undefined
+            ? snapshot.wirelessStatus
+            : state.wirelessStatus;
+        const wirelessSupplied =
+          snapshot.wirelessDomains !== undefined ||
+          Boolean(snapshot.meta && Array.isArray(snapshot.meta.wireless_domains));
+        let nextTargetRev = state.wirelessSyncTargetRevision;
+        const hasStatusError = Object.values(nextStatus).some((entry) => Boolean(entry?.error));
+        if (
+          nextRevision !== null &&
+          ((wirelessSupplied &&
+            (nextTargetRev === null ||
+              JSON.stringify(nextDomains) !== JSON.stringify(state.wirelessDomains))) ||
+            hasStatusError)
+        ) {
+          nextTargetRev = Math.max(nextTargetRev ?? 0, nextRevision);
+        }
+        const nextWirelessRevision =
+          wirelessSupplied && nextRevision !== null ? nextRevision : state.wirelessRevision;
+        return {
+          ...state,
+          meta: snapshot.meta !== undefined ? snapshot.meta : state.meta,
+          revision: nextRevision,
+          wirelessRevision: nextWirelessRevision,
+          nodes: preservePositions(normalizeNodes(snapshot.nodes), state.nodes, preserve.nodeIds),
+          networks: preservePositions(snapshot.networks, state.networks, preserve.networkIds),
+          topology: snapshot.topology,
+          links: snapshot.links,
+          defaults: snapshot.defaults !== undefined ? snapshot.defaults : state.defaults,
+          wirelessDomains: nextDomains,
+          wirelessAvailable:
+            snapshot.wirelessAvailable !== undefined
+              ? snapshot.wirelessAvailable
+              : state.wirelessAvailable,
+          wirelessStatus: nextStatus,
+          selectedWirelessDomainId: nextSelectedDomainId(
+            nextDomains,
+            state.selectedWirelessDomainId
+          ),
+          wirelessSyncTargetRevision: nextTargetRev,
+        };
+      });
     },
 
     /** Refresh the concurrency token after a successful guarded write (#245). */
@@ -310,6 +398,120 @@ function createLabState() {
               meta: state.meta ? { ...state.meta, revision } : state.meta,
             }
       );
+    },
+
+    setWirelessSnapshot(
+      snapshot: Partial<WirelessSnapshot>,
+      options: { markSyncTarget?: boolean } = {}
+    ): void {
+      store.update((state) => {
+        const incomingRevision =
+          typeof snapshot.revision === 'number' ? snapshot.revision : null;
+        if (
+          incomingRevision !== null &&
+          state.wirelessRevision !== null &&
+          incomingRevision < state.wirelessRevision
+        ) {
+          return state;
+        }
+        const nextDomains =
+          snapshot.wireless_domains !== undefined
+            ? snapshot.wireless_domains
+            : state.wirelessDomains;
+        const nextWirelessRevision =
+          incomingRevision !== null ? incomingRevision : state.wirelessRevision;
+        const nextLabRevision =
+          incomingRevision !== null
+            ? Math.max(state.revision ?? incomingRevision, incomingRevision)
+            : state.revision;
+        const nextStatus =
+          snapshot.status !== undefined ? snapshot.status : state.wirelessStatus;
+        let nextTargetRev = state.wirelessSyncTargetRevision;
+        const hasSnapshotError = Boolean(
+          snapshot.status && Object.values(snapshot.status).some((entry) => Boolean(entry?.error))
+        );
+        if (nextWirelessRevision !== null) {
+          if (
+            options.markSyncTarget ||
+            (snapshot.wireless_domains !== undefined &&
+              (nextTargetRev === null ||
+                JSON.stringify(nextDomains) !== JSON.stringify(state.wirelessDomains))) ||
+            hasSnapshotError
+          ) {
+            nextTargetRev = Math.max(nextTargetRev ?? 0, nextWirelessRevision);
+          }
+        }
+        return {
+          ...state,
+          revision: nextLabRevision,
+          wirelessRevision: nextWirelessRevision,
+          meta:
+            state.meta && nextLabRevision !== null
+              ? { ...state.meta, revision: nextLabRevision }
+              : state.meta,
+          wirelessDomains: nextDomains,
+          wirelessAvailable:
+            snapshot.available !== undefined ? snapshot.available : state.wirelessAvailable,
+          wirelessStatus: nextStatus,
+          selectedWirelessDomainId: nextSelectedDomainId(
+            nextDomains,
+            state.selectedWirelessDomainId
+          ),
+          wirelessSyncTargetRevision: nextTargetRev,
+        };
+      });
+    },
+
+    setWirelessObservation(
+      status: Record<string, WirelessEndpointStatus> | undefined,
+      available?: Record<string, WirelessEndpoint[]>
+    ): void {
+      store.update((state) => ({
+        ...state,
+        ...(available !== undefined ? { wirelessAvailable: available } : {}),
+        ...(status !== undefined ? { wirelessStatus: status } : {}),
+      }));
+    },
+
+    setWirelessStatus(
+      status: Record<string, WirelessEndpointStatus> | undefined,
+      revision?: number
+    ): void {
+      if (!status) return;
+      store.update((state) => {
+        if (
+          typeof revision === 'number' &&
+          state.revision !== null &&
+          revision < state.revision
+        ) {
+          return state;
+        }
+        const nextTargetRev =
+          typeof revision === 'number'
+            ? Math.max(state.wirelessSyncTargetRevision ?? 0, revision)
+            : state.wirelessSyncTargetRevision;
+        return {
+          ...state,
+          wirelessStatus: { ...state.wirelessStatus, ...status },
+          wirelessSyncTargetRevision: nextTargetRev,
+        };
+      });
+    },
+
+    setSelectedWirelessDomainId(domainId: string | null): void {
+      store.update((state) =>
+        state.selectedWirelessDomainId === domainId
+          ? state
+          : { ...state, selectedWirelessDomainId: domainId }
+      );
+    },
+
+    setLayoutPending(nodeIds: number[], error: string | null = null): void {
+      store.update((state) => ({
+        ...state,
+        pendingLayoutNodeIds: nodeIds,
+        layoutSaveError: error,
+      }));
     },
 
     /**

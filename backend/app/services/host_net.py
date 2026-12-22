@@ -332,6 +332,16 @@ def oob_netns_name(lab_id: str, node_id: int) -> str:
     return f"nve-{h:04x}-d{node_id}-oob"
 
 
+def wifi_netns_name(lab_id: str, domain_id: str) -> str:
+    """Return the isolated network namespace name for a wireless domain."""
+    instance_id = get_instance_id()
+    lab_hash = _lab_hash(lab_id, instance_id)
+    dom_hash = hashlib.blake2b(
+        f"{instance_id}:{lab_id}:{domain_id}".encode("utf-8"), digest_size=4
+    ).hexdigest()
+    return f"nve-{lab_hash:04x}-w{dom_hash}"
+
+
 def _oob_lease_root() -> Path:
     override = os.environ.get("NOVA_VE_OOB_LEASE_ROOT", "").strip()
     return Path(override) if override else Path("/run/nova-ve/oob-leases")
@@ -1530,6 +1540,7 @@ import re as _re
 _RE_BRIDGE = _re.compile(r"^nove([0-9a-f]{4})(n\d{1,5}|mg|m(\d{1,3}))$")
 _RE_NVE_IFACE = _re.compile(r"^nve([0-9a-f]{4})d(\d{1,3})(i\d{1,2}[hp]?|mt[hp]?|m[hp])$")
 _RE_OOB_NETNS = _re.compile(r"nve-([0-9a-f]{4})-d(\d{1,3})-oob")
+_RE_WIFI_NETNS = _re.compile(r"nve-([0-9a-f]{4})-w([0-9a-f]{8})")
 
 
 def oob_netns_setup(
@@ -1844,3 +1855,83 @@ def sweep_orphan_oob_netns(known_lab_ids: "set[str]") -> list[str]:
         logger.warning("orphan-sweep: found orphan oob netns %s (no matching lab)", ns)
         removed.extend(_sweep_oob_segment(m.group(1), int(m.group(2))))
     return removed
+
+
+def wifi_domain_start(lab_id: str, domain_id: str) -> dict[str, Any]:
+    """Start a domain's isolated netns, external medium, and unprivileged worker."""
+    if sandbox_mode():
+        raise HostNetError("Sandbox mode: wireless domain runtime cannot start without a host netns.")
+    proc = _invoke_helper("wifi-domain-start", str(lab_id), str(domain_id))
+    try:
+        payload = json.loads(proc.stdout or "")
+    except (TypeError, ValueError) as exc:
+        raise HostNetError(
+            f"wifi-domain-start returned invalid JSON: {(proc.stdout or '').strip()!r}",
+            returncode=proc.returncode,
+            stderr=proc.stderr or "",
+        ) from exc
+    if not isinstance(payload, dict) or not payload.get("ns") or not payload.get("ctrl_sock"):
+        raise HostNetError("wifi-domain-start returned incomplete domain runtime metadata.")
+    return payload
+
+
+def wifi_domain_stop(lab_id: str, domain_id: str) -> None:
+    """Stop a wireless domain's processes and delete its isolated netns."""
+    if sandbox_mode():
+        return
+    _invoke_helper("wifi-domain-stop", str(lab_id), str(domain_id))
+
+
+def wifi_netns_cleanup(ns: str) -> None:
+    """Clean up an orphan wireless domain netns by validated namespace name."""
+    if sandbox_mode():
+        return
+    _invoke_helper("wifi-netns-cleanup", str(ns))
+
+
+def _list_wifi_netns() -> list[str]:
+    try:
+        proc = _run([_ip_bin(), "netns", "list"])
+    except FileNotFoundError:
+        return []
+    if proc.returncode != 0:
+        return []
+    names: list[str] = []
+    for line in proc.stdout.splitlines():
+        first = line.strip().split(None, 1)
+        if first and _RE_WIFI_NETNS.fullmatch(first[0]):
+            names.append(first[0])
+    return names
+
+
+def sweep_orphan_wifi_netns(known_lab_ids: "set[str]") -> list[str]:
+    """Delete every wireless domain namespace whose lab is not in ``known_lab_ids``."""
+    try:
+        instance_id = get_instance_id()
+    except HostNetInstanceIdMissing:
+        return []
+
+    known_hashes = {f"{_lab_hash(lab_id, instance_id):04x}" for lab_id in known_lab_ids}
+    removed: list[str] = []
+    for ns in _list_wifi_netns():
+        match = _RE_WIFI_NETNS.fullmatch(ns)
+        if not match or match.group(1) in known_hashes:
+            continue
+        logger.warning("orphan-sweep: found orphan wifi netns %s (no matching lab)", ns)
+        try:
+            wifi_netns_cleanup(ns)
+            removed.append(ns)
+        except Exception:  # noqa: BLE001
+            logger.warning("orphan-sweep: failed wifi netns cleanup (%s)", ns, exc_info=True)
+    return removed
+
+
+def wireless_supported() -> bool:
+    """Check whether the helper can run a domain with the external nova-v1 medium."""
+    if sandbox_mode():
+        return False
+    try:
+        proc = _invoke_helper("wifi-domain-capability")
+    except (HostNetError, OSError):
+        return False
+    return (proc.stdout or "").strip() == "wifi-nova-v1"
