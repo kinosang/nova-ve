@@ -125,7 +125,7 @@ test('wireless areas keep world coordinates and reject stale edits without overw
   });
   await page.reload();
   await expect(title).toBeVisible();
-  await node.getByTestId('node-icon-container').hover();
+  await node.getByTestId('custom-node-card').hover();
   await title.click();
   await page.getByLabel('Area name').fill('Conflicting edit');
   await page.getByRole('button', { name: 'Save area' }).click();

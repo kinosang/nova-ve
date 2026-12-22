@@ -197,6 +197,8 @@
   // layout saves before GETting lab state (otherwise the GET races the
   // 500ms debounced PUT and returns pre-edit positions).
   let canvasRef: TopologyCanvas | null = null;
+  let canvasMountKey = '';
+  let lastCanvasRoute = '';
   let lastLoadedRoute = '';
   let dragState:
     | { startX: number; startY: number; originX: number; originY: number; windowId: number | null }
@@ -555,6 +557,12 @@
       }
 
       // Positions with a pending layout PUT survive the snapshot.
+      if (lastCanvasRoute !== labId) {
+        lastCanvasRoute = labId;
+        canvasMountKey = '';
+      } else if ($labState.meta?.id && $labState.meta.id !== meta.id) {
+        canvasMountKey = meta.id;
+      }
       labState.setLabId(labId);
       refreshFailureReported = false;
       wirelessSnapshotSynced = wirelessData !== null && consistentWireless;
@@ -2018,7 +2026,7 @@
       />
       <div bind:this={canvasContainerEl} class="relative min-w-0 flex-1 overflow-hidden rounded-2xl border border-gray-800 bg-gray-900/70">
         <SvelteFlowProvider>
-          {#key `${labId}:${$labState.meta?.id ?? ''}`}
+          {#key `${labId}:${canvasMountKey}`}
           <TopologyCanvas
             bind:this={canvasRef}
             labId={labId}

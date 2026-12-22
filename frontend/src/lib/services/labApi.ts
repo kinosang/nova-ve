@@ -299,7 +299,6 @@ export function createLayoutDebouncer(
         // or flush retries it. Dropping it here is what made a transient
         // failure silently revert the canvas on the next reload.
         requeue(payload);
-        inflightIds = { nodeIds: new Set(), networkIds: new Set() };
         if (opts.onError) {
           opts.onError(error);
         }

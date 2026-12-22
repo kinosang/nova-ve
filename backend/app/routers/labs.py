@@ -5335,6 +5335,7 @@ async def put_wireless(
         },
     }
 
+
 def _layout_position(record: dict) -> dict[str, int] | None:
     """Read a position the integer-only layout writer can restore exactly."""
     left, top = record.get("left", 0), record.get("top", 0)
@@ -5385,9 +5386,9 @@ async def put_layout(
     area_notices: list[dict] = []
     sync_snapshot: dict[str, Any] | None = None
     sync_revision = 0
-    lab_id = ""
     expected_lab_id = request.headers.get("x-nova-lab-id")
     positions = []
+    lab_id = ""
 
     async with _locked_lab(normalized) as (lab, error):
         if error is not None:
@@ -5414,9 +5415,8 @@ async def put_layout(
                 },
             )
 
-        node_updates = body.get("nodes") or []
         nodes = data.get("nodes") or {}
-        domains = (data.get("wireless_domains") or []) if node_updates else []
+        domains = (data.get("wireless_domains") or []) if body.get("nodes") else []
         has_areas = _has_wireless_areas(domains)
         old_positions = {
             str(member["node_id"]): {"left": node.get("left"), "top": node.get("top")}
@@ -5427,7 +5427,6 @@ async def put_layout(
             if isinstance(node := nodes.get(str(member["node_id"])), dict)
         }
         has_distance_members = bool(old_positions)
-
         if has_areas:
             for entry in body.get("nodes") or []:
                 if isinstance(entry, dict):
@@ -5546,6 +5545,7 @@ async def put_layout(
         )
     if area_notices:
         result["area_notices"] = area_notices
+
     return {
         "code": 200,
         "status": "success",
