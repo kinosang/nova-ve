@@ -64,6 +64,16 @@ for (const authored of [true, false]) {
   });
 }
 
+test('opening a wide lab restores the saved overview below half scale', async ({ page }) => {
+  await openLab(page, { viewport_authored: true, viewport: { x: 15, y: 14, zoom: 0.35 } });
+  const first = page.locator('.svelte-flow__node[data-id="node1"]');
+  const third = page.locator('.svelte-flow__node[data-id="node3"]');
+  await expect(third).toBeVisible();
+  const left = (await first.boundingBox())!.x;
+  const right = (await third.boundingBox())!.x;
+  expect(right - left).toBeCloseTo((850 - 100) * 0.35, 1);
+});
+
 test('wireless areas keep world coordinates and reject stale edits without overwriting another session', async ({ page }) => {
   const view = { viewport_authored: true, viewport: { x: 40, y: 30, zoom: 1.25 }, revision: 7 };
   await openLab(page, view);
