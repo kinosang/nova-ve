@@ -42,6 +42,7 @@
     MiniMap,
     Panel,
     SvelteFlow,
+    useStore,
     useSvelteFlow,
     type Edge,
     type Node
@@ -145,6 +146,8 @@
   // Snapshot once per canvas mount; background lab refreshes must preserve local pan/zoom.
   const openingMeta = get(labState).meta;
   const initialViewport = openingMeta?.viewport_authored ? openingMeta.viewport ?? undefined : undefined;
+  // The zoom action clamps the initial viewport before SvelteFlow applies its props.
+  useStore().minZoom.set(0.1);
   /** v2 links[] — the source of truth for edges (US-082). */
   /** v2 lab defaults (notably ``link_style`` for edge routing). */
   export let consoleSelectorWindows: ConsoleSelectorWindow[] = [];
@@ -3274,7 +3277,6 @@
     nodesDraggable={!flowLocked}
     elementsSelectable={!flowLocked}
     colorMode="dark"
-    minZoom={0.1}
     maxZoom={2}
     panOnDrag={!flowLocked}
     panOnScroll={!flowLocked}
