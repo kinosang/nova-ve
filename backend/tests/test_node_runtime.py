@@ -405,9 +405,11 @@ def wasm_qemu_lab(wireless_qemu_lab, tmp_path):
 def test_qemu_serial_launch_preserves_wired_and_seed_devices_and_persists_metadata_only(
     wasm_qemu_lab, patched_settings, monkeypatch,
 ):
-    from app.services.runtime import wifi_domain, wifi_seed
+    from app.services.runtime import wifi_domain, wifi_seed, wifi_wasm
 
     lab, module = wasm_qemu_lab
+    # Validate before replacing subprocess calls for the QEMU launch.
+    wifi_wasm.validate_module(module)
     node = lab["nodes"]["1"]
     node["extras"].update(qemu_options="-bios sample-bios.bin", disk_bus="sata")
     lab["wireless_domains"][0]["members"][0].update(ssid="Sample", channel=6, security="wpa2", psk_saved=True)
