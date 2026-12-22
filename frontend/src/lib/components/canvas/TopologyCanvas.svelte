@@ -1478,6 +1478,7 @@
   async function editArea(domainId: string | null, rectangle?: WirelessArea, move = false) {
     drawingArea = false;
     if (areaReadOnly || areaSaving || areaDraft) return;
+    const original = move ? $labState.wirelessDomains.find(d => d.id === domainId)?.area : undefined;
     areaSaving = true;
     areaError = '';
     await layoutDebouncer.flush();
@@ -1485,9 +1486,13 @@
     if (canvasDestroyed || $labState.labId !== labId || areaReadOnly || layoutDebouncer.pending()) return;
     const identity = $labState.meta?.id;
     const revision = $labState.revision;
-    const domain = $labState.wirelessDomains.find(d => d.id === domainId);
-    const area = rectangle ?? domain?.area;
-    if (!area || !identity || revision === null || (domainId && !domain?.area)) {
+    const currentArea = $labState.wirelessDomains.find(d => d.id === domainId)?.area;
+    const area = rectangle ?? currentArea;
+    const geometryChanged = move && (
+      !original || !currentArea || original.left !== currentArea.left || original.top !== currentArea.top ||
+      original.width !== currentArea.width || original.height !== currentArea.height
+    );
+    if (!area || !identity || revision === null || (domainId && !currentArea) || geometryChanged) {
       dispatch('snapshot-needed');
       toastStore.push('The lab changed. Reopen the area after it reloads.');
       return;
@@ -1600,19 +1605,19 @@
   }
 
   async function handleZoomIn() {
-    if (canvasLocked) return;
+    if (flowLocked) return;
     await zoomIn({ duration: 120 });
     syncFrameZoom(getViewport?.());
   }
 
   async function handleZoomOut() {
-    if (canvasLocked) return;
+    if (flowLocked) return;
     await zoomOut({ duration: 120 });
     syncFrameZoom(getViewport?.());
   }
 
   async function handleFitView() {
-    if (canvasLocked) return;
+    if (flowLocked) return;
     await fitView({ duration: 180, padding: 0.2 });
     syncFrameZoom(getViewport?.());
   }
@@ -1767,7 +1772,7 @@
   function handleViewportEnd(viewport: LabViewport) {
     if (!viewport) return;
     syncFrameZoom(viewport);
-    layoutDebouncer.pushViewport(viewport);
+    if (!areaBusy) layoutDebouncer.pushViewport(viewport);
   }
 
   function getLinkIndexesForEdge(edgeId: string): number[] {
@@ -3637,7 +3642,7 @@
               on:click={handleZoomIn}
               title="zoom in"
               aria-label="zoom in"
-              disabled={canvasLocked}
+              disabled={flowLocked}
             >
               <ZoomIn class="h-5 w-5" />
             </button>
@@ -3647,7 +3652,7 @@
               on:click={handleZoomOut}
               title="zoom out"
               aria-label="zoom out"
-              disabled={canvasLocked}
+              disabled={flowLocked}
             >
               <ZoomOut class="h-5 w-5" />
             </button>
@@ -3657,7 +3662,7 @@
               on:click={handleFitView}
               title="center content"
               aria-label="center content"
-              disabled={canvasLocked}
+              disabled={flowLocked}
             >
               <LocateFixed class="h-5 w-5" />
             </button>

@@ -9,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DragEndpoint, InterfaceEndpoint, NetworkEndpoint, NodeSlotEndpoint } from '$lib/stores/dragLink';
 import { dragLinkStore } from '$lib/stores/dragLink';
 import { selectedPortInfoStore } from '$lib/stores/portInfo';
-import type { Link, NetworkData, NodeCatalog, NodeData, TemplateCapabilities } from '$lib/types';
+import type { Link, NetworkData, NodeCatalog, NodeData, TemplateCapabilities, WirelessDomain } from '$lib/types';
 
 vi.mock('@xyflow/svelte', async () => {
   const SvelteFlow = (await import('./mocks/SvelteFlowMock.svelte')).default;
@@ -28,7 +28,9 @@ vi.mock('@xyflow/svelte', async () => {
     useSvelteFlow: () => ({
       viewport: writable({ x: 0, y: 0, zoom: 1 }),
       fitView: vi.fn(async () => {}),
-      screenToFlowPosition: vi.fn(() => ({ x: 200, y: 200 })),
+      screenToFlowPosition: vi.fn((point: { x: number; y: number }, options?: { snapToGrid?: boolean }) =>
+        options?.snapToGrid === false ? point : { x: 200, y: 200 }
+      ),
       zoomIn: vi.fn(async () => {}),
       zoomOut: vi.fn(async () => {}),
     }),
@@ -70,7 +72,8 @@ const { debouncerMocks } = vi.hoisted(() => ({
   }>,
 }));
 
-vi.mock('$lib/services/labApi', () => ({
+vi.mock('$lib/services/labApi', async (importOriginal) => ({
+  ...await importOriginal<typeof import('$lib/services/labApi')>(),
   LayoutConflictError: class LayoutConflictError extends Error {
     serverRevision: number | null = null;
   },
@@ -896,6 +899,104 @@ describe('TopologyCanvas lab controls', () => {
     await fireEvent.click(screen.getByRole('button', { name: 'lock canvas' }));
     await fireEvent.click(add());
     expect(area()).toBeDisabled();
+  });
+
+  function renderWirelessCanvas(domains: WirelessDomain[] = []) {
+    const labId = 'lab-hotplug';
+    labState.setLabId(labId);
+    labState.setMeta({
+      id: 'wireless-lab', name: 'Wireless lab', filename: labId, path: labId,
+      owner: '', author: '', description: '', version: '', grid: false, lock: false,
+    });
+    labState.setWirelessSnapshot({ wireless_domains: domains, revision: 7 });
+    const index = debouncerMocks.length;
+    render(TopologyCanvas, { props: { labId } });
+    return debouncerMocks[index];
+  }
+
+  it('locks zoom, fit and viewport saves while drawing or editing a wireless area', async () => {
+    const debouncer = renderWirelessCanvas();
+    const controls = ['zoom in', 'zoom out', 'center content'].map(name => screen.getByRole('button', { name }));
+    const moveEnd = (zoom: number) => fireEvent(screen.getByTestId('svelte-flow-mock'), new CustomEvent('mock-flow-event', {
+      detail: { type: 'moveend', detail: { x: 25, y: 30, zoom } },
+    }));
+    for (const control of controls) expect(control).toBeEnabled();
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Open add element menu' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Wireless Area' }));
+    for (const control of controls) expect(control).toBeDisabled();
+    await moveEnd(1.1);
+
+    await fireEvent.click(screen.getByTestId('wireless-area-draw-surface'), { detail: 0 });
+    const editor = await screen.findByRole('region', { name: 'Wireless area editor' });
+    for (const control of controls) expect(control).toBeDisabled();
+    await moveEnd(1.2);
+    expect(debouncer.pushViewport).not.toHaveBeenCalled();
+
+    await fireEvent.click(within(editor).getByRole('button', { name: 'Cancel' }));
+    for (const control of controls) expect(control).toBeEnabled();
+    await moveEnd(1.3);
+    expect(debouncer.pushViewport.mock.calls).toEqual([[{ x: 25, y: 30, zoom: 1.3 }]]);
+  });
+
+  it.each([
+    { changesGeometry: true, description: 'preserves a concurrent resize' },
+    { changesGeometry: false, description: 'saves the move with the latest lab revision and domain data' },
+  ])('$description when the layout flush completes', async ({ changesGeometry }) => {
+    const area = { left: 20, top: 30, width: 100, height: 80 };
+    const domain: WirelessDomain = {
+      id: 'west', name: 'West wing', mode: 'fixed', meters_per_unit: 1, members: [], area,
+    };
+    const debouncer = renderWirelessCanvas([domain]);
+    const { promise: layoutFlushed, resolve: finishLayout } = Promise.withResolvers<void>();
+    debouncer.flush.mockReturnValueOnce(layoutFlushed);
+
+    const title = screen.getByRole('button', { name: 'Edit wireless area West wing' });
+    Object.assign(title, { setPointerCapture: vi.fn(), hasPointerCapture: () => false });
+    const pointer = (type: string, clientX: number, clientY: number) => {
+      const event = new MouseEvent(type, { bubbles: true, button: 0, clientX, clientY });
+      Object.defineProperty(event, 'pointerId', { value: 1 });
+      return fireEvent(title, event);
+    };
+
+    const latest = {
+      ...domain, name: 'Renamed wing', area: { ...area, width: changesGeometry ? 150 : 100 },
+    };
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => Response.json({
+      code: 200,
+      data: {
+        wireless_domains: JSON.parse(String(init?.body)).wireless_domains,
+        revision: 9, available: {}, status: {},
+      },
+    }));
+
+    try {
+      await pointer('pointerdown', 80, 100);
+      await pointer('pointerup', 120, 80);
+      expect(title).not.toBeInTheDocument();
+      labState.setWirelessSnapshot({ wireless_domains: [latest], revision: 8 });
+      finishLayout();
+
+      await screen.findByRole('button', { name: 'Edit wireless area Renamed wing' });
+      if (changesGeometry) {
+        expect(fetchMock).not.toHaveBeenCalled();
+        expect(get(labState).wirelessDomains[0].area).toEqual({ left: 20, top: 30, width: 150, height: 80 });
+      } else {
+        const moved = { left: 60, top: 10, width: 100, height: 80 };
+        expect(fetchMock.mock.calls).toEqual([['/api/labs/lab-hotplug/wireless', expect.objectContaining({
+          method: 'PUT',
+          headers: expect.objectContaining({ 'If-Match': '8', 'x-nova-lab-id': 'wireless-lab' }),
+          body: JSON.stringify({ wireless_domains: [{ ...latest, area: moved }] }),
+        })]]);
+        expect(get(labState)).toMatchObject({
+          wirelessDomains: [{ id: 'west', area: moved }],
+          wirelessSyncTargetRevision: 9,
+        });
+      }
+    } finally {
+      finishLayout();
+      fetchMock.mockRestore();
+    }
   });
 
   it('opens node context menus and configuration dialogs in Zen mode', async () => {
