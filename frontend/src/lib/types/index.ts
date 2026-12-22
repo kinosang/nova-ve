@@ -930,7 +930,6 @@ export interface LabDefaults {
 export type WirelessMode = 'fixed' | 'distance';
 export type WirelessTransport = 'ethernet' | 'vwifi-ath9k' | 'wasm';
 export type WirelessAttachment = 'ethernet' | 'vwifi-ath9k' | 'virtio-serial';
-export type WirelessRole = 'ap' | 'sta';
 export type WirelessSecurity = 'open' | 'wpa2';
 type WirelessInput = 'ssid' | 'channel' | 'security' | 'psk';
 
@@ -939,7 +938,6 @@ export interface WirelessEndpoint {
   profile: string;
   profile_digest: string;
   transport: WirelessTransport;
-  role: WirelessRole;
   attachment: WirelessAttachment;
   receive: 'fixed' | 'guest';
   inputs: WirelessInput[];
@@ -949,9 +947,22 @@ export interface WirelessEndpoint {
   frequency?: number;
 }
 
+export interface WirelessArea {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+export interface WirelessAreaNotice {
+  node_id: number;
+  reason: string;
+}
+
 export interface WirelessDomainMember {
   node_id: number;
   endpoint: string;
+  auto?: boolean;
   ssid?: string;
   channel?: number;
   security?: WirelessSecurity;
@@ -963,6 +974,7 @@ export interface WirelessDomainMember {
 export interface WirelessDomain {
   id: string;
   name: string;
+  area?: WirelessArea;
   mode: WirelessMode;
   meters_per_unit: number;
   members: WirelessDomainMember[];
@@ -981,6 +993,7 @@ export interface WirelessEndpointStatus {
 
 export interface WirelessSnapshot {
   wireless_domains: WirelessDomain[];
+  area_notices?: WirelessAreaNotice[];
   revision?: number | null;
   available: Record<string, WirelessEndpoint[]>;
   status: Record<string, WirelessEndpointStatus>;

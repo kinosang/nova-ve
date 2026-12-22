@@ -292,7 +292,9 @@ def get_secret(name: str, base_dir: Path | None = None) -> str | None:
 
 
 def has_secret(name: str, base_dir: Path | None = None) -> bool:
-    return get_secret(name, base_dir) is not None
+    """Distinguish an absent secret from an unreadable vault before an edit."""
+    with _LOCK:
+        return bool(_read_all_unlocked(base_dir).get(name))
 
 
 def set_secret(name: str, value: str, base_dir: Path | None = None) -> None:

@@ -17,7 +17,6 @@ BUILTIN_DIR = Path(__file__).resolve().parents[2] / "wireless_profiles"
 PROFILE_DIRNAME = "wireless_profiles"
 _ID_PATTERN = r"[a-z0-9][a-z0-9_-]{0,62}"
 PROFILE_RE = re.compile(rf"(builtin|template|image):({_ID_PATTERN})@1")
-ROLES = frozenset({"ap", "sta"})
 _RADIO_INPUTS = ("ssid", "channel", "security", "psk")
 _ATTACHMENTS = frozenset({"ethernet", "virtio-serial", "vwifi-ath9k"})
 _FILE_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}")
@@ -236,12 +235,11 @@ def _collect_json_seed_inputs(
 def _seed(
     raw: Any,
     inputs: list[str],
-    role: str,
     directory: ProfileDirectory,
     reference: str,
     resource_names: set[str] | None,
 ) -> dict[str, Any]:
-    where = f"Wireless profile {reference!r} role {role!r}.seed"
+    where = f"Wireless profile {reference!r}.seed"
     seed = _object(raw, {"renderer", "trigger", "files"}, where)
     renderer = seed.get("renderer")
     if renderer == "none":
@@ -298,7 +296,6 @@ def _seed(
 
 def resolve(
     reference: str,
-    role: str,
     directory: ProfileDirectory | None = None,
     *,
     resources: set[str] | None = None,
@@ -320,7 +317,9 @@ def resolve(
         raw = json.loads(text, object_pairs_hook=_unique_object)
     except (ValueError, RecursionError) as exc:
         raise ValueError(f"{where} must contain valid JSON without duplicate fields.") from exc
-    entry = _object(raw, {"attachment", "transport", "receive", "codec", "roles", "default_frequency"}, where)
+    entry = _object(raw, {
+        "attachment", "transport", "receive", "codec", "inputs", "seed", "default_frequency",
+    }, where)
     attachment, transport, receive = entry.get("attachment"), entry.get("transport"), entry.get("receive")
     if not isinstance(attachment, str) or attachment not in _ATTACHMENTS:
         raise ValueError(f"{where}.attachment is unsupported.")
@@ -335,23 +334,14 @@ def resolve(
     frequency = entry.get("default_frequency")
     if "default_frequency" in entry and not valid_frequency(frequency):
         raise ValueError(f"{where}.default_frequency must be a supported frequency in MHz.")
-    roles = _object(entry.get("roles"), set(ROLES), f"{where}.roles")
-    if role not in roles:
-        raise ValueError(f"{where} does not support role {role!r}.")
+    fields = entry.get("inputs")
+    if (not isinstance(fields, list) or len(fields) > len(_RADIO_INPUTS)
+        or any(field not in _RADIO_INPUTS for field in fields) or len(set(fields)) != len(fields)
+        or ("psk" in fields and "security" not in fields)):
+        raise ValueError(f"{where} has invalid inputs.")
+    inputs = [item for item in _RADIO_INPUTS if item in fields]
     names = {declaration} if resources is not None else None
-    normalized_roles = {}
-    for key, raw_role in roles.items():
-        role_entry = _object(raw_role, {"inputs", "seed"}, f"{where} role {key!r}")
-        fields = role_entry.get("inputs")
-        if (not isinstance(fields, list) or len(fields) > len(_RADIO_INPUTS)
-            or any(field not in _RADIO_INPUTS for field in fields) or len(set(fields)) != len(fields)
-            or ("psk" in fields and "security" not in fields)):
-            raise ValueError(f"{where} role {key!r} has invalid inputs.")
-        inputs = [item for item in _RADIO_INPUTS if item in fields]
-        normalized_roles[key] = {
-            "inputs": inputs,
-            "seed": _seed(role_entry.get("seed"), inputs, key, directory, reference, names),
-        }
+    seed = _seed(entry.get("seed"), inputs, directory, reference, names)
 
     wasm = None
     if transport == "wasm":
@@ -361,11 +351,13 @@ def resolve(
     else:
         codec = _codec(entry.get("codec"), attachment, f"{where}.codec")
 
-    canonical = {"attachment": attachment, "transport": transport, "receive": receive, "codec": codec,
-                 "roles": normalized_roles, "default_frequency": frequency}
+    normalized = {
+        "attachment": attachment, "transport": transport, "receive": receive, "codec": codec,
+        "inputs": inputs, "seed": seed,
+    }
+    canonical = {**normalized, "default_frequency": frequency}
     digest = hashlib.sha256(json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("ascii")).hexdigest()
-    normalized = {"profile": reference, "profile_digest": digest, "attachment": attachment, "transport": transport,
-                  "receive": receive, "codec": codec, "role": role, **normalized_roles[role]}
+    normalized.update(profile=reference, profile_digest=digest)
     if frequency is not None:
         normalized["frequency"] = frequency
     if wasm is not None:

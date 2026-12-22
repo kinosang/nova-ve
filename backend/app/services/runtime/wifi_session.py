@@ -24,7 +24,6 @@ from app.services.runtime.wifi_wire import (
     frequency_band,
     pack_ethernet_metadata,
 )
-from app.services.wireless_profiles import ROLES
 
 _CONNECT, _GUEST, _MEDIUM, _TIMER, _DISCONNECT = range(1, 6)
 _WRITE_GUEST, _SEND_AIR, _SET_READY, _ARM_TIMER = range(1, 5)
@@ -79,15 +78,15 @@ class WasmSession:
         else:
             raise ValueError("Invalid Wasm guest attachment")
         self._ethernet = attachment == "ethernet"
-        role, mac = endpoint.get("role"), endpoint.get("mac")
-        if not isinstance(role, str) or role not in ROLES or not isinstance(mac, str) or not is_unicast_mac(mac):
-            raise ValueError("Invalid Wasm endpoint role or MAC")
+        mac = endpoint.get("mac")
+        if not isinstance(mac, str) or not is_unicast_mac(mac):
+            raise ValueError("Invalid Wasm endpoint MAC")
         self._tx_mac = bytes.fromhex(mac.replace(":", ""))
         digest = rules.get("sha256")
         self._module = load_module(Path(endpoint["directory"]), endpoint["endpoint"], digest)
         self._metadata_tag = b"\x00wasm-v1\x00" + bytes.fromhex(digest)
         self._config = json.dumps(
-            {"role": role, "mac": mac, "frequency": endpoint.get("frequency")}, separators=(",", ":"),
+            {"mac": mac, "frequency": endpoint.get("frequency")}, separators=(",", ":"),
         ).encode("utf-8")
         self.startup_failure: asyncio.Future[Exception] = asyncio.get_running_loop().create_future()
 

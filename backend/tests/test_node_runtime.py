@@ -330,12 +330,8 @@ def wireless_qemu_lab(monkeypatch, patched_settings, sample_lab, tmp_path):
             "kind": "ethernet", "format": "sample", "ethertype": 0x88B5,
             "header_length": 14, "frequency": {"source": "endpoint"}, "check_beacon": False,
         },
-        "roles": {
-            "ap": {
-                "inputs": ["ssid", "channel", "security", "psk"],
-                "seed": {"renderer": "files", "trigger": "ssid", "files": {"radio.cfg": "radio.in"}},
-            },
-        },
+        "inputs": ["ssid", "channel", "security", "psk"],
+        "seed": {"renderer": "files", "trigger": "ssid", "files": {"radio.cfg": "radio.in"}},
     }), encoding="utf-8")
     (profile_dir / "radio.in").write_text("ssid=${ssid}\nchannel=${channel}\nkey=${psk}\n", encoding="utf-8")
     (template_dir / "radio.yml").write_text(
@@ -349,10 +345,8 @@ extras:
   wireless_endpoints:
     - id: radio0
       profile: "builtin:vwifi-ath9k@1"
-      role: ap
     - id: radioeth
       profile: "template:sample@1"
-      role: ap
       interface_index: 1
 capabilities:
   machine: pc
@@ -391,15 +385,13 @@ def wasm_qemu_lab(wireless_qemu_lab, tmp_path):
     (profiles / "serial@1.json").write_text(json.dumps({
         "attachment": "virtio-serial", "transport": "wasm", "receive": "guest",
         "codec": {"kind": "wasm", "module": "radio.wasm", "abi": 1, "ports": ["frames", "control"]},
-        "roles": {"ap": {
-            "inputs": ["ssid", "channel", "security", "psk"],
-            "seed": {"renderer": "files", "trigger": "ssid", "files": {"radio.cfg": "radio.in"}},
-        }},
+        "inputs": ["ssid", "channel", "security", "psk"],
+        "seed": {"renderer": "files", "trigger": "ssid", "files": {"radio.cfg": "radio.in"}},
     }), encoding="utf-8")
     template = qemu / "radio.yml"
     declaration = yaml.safe_load(template.read_text(encoding="utf-8"))
     declaration["extras"]["wireless_endpoints"].append(
-        {"id": "radio.main", "profile": "template:serial@1", "role": "ap"},
+        {"id": "radio.main", "profile": "template:serial@1"},
     )
     template.write_text(json.dumps(declaration), encoding="utf-8")
     wireless_qemu_lab["wireless_domains"][0]["members"] = [
@@ -518,7 +510,7 @@ def test_qemu_duplicate_profile_port_names_fail_preview_and_launch(wasm_qemu_lab
     template = tmp_path / "templates" / "qemu" / "radio.yml"
     declaration = json.loads(template.read_text(encoding="utf-8"))
     declaration["extras"]["wireless_endpoints"].append(
-        {"id": "radio.spare", "profile": "template:serial@1", "role": "ap"},
+        {"id": "radio.spare", "profile": "template:serial@1"},
     )
     template.write_text(json.dumps(declaration), encoding="utf-8")
     lab["wireless_domains"][0]["members"].append({"node_id": 1, "endpoint": "radio.spare"})
@@ -727,9 +719,10 @@ def test_qemu_worker_preflight_receives_members_before_provisioning(
     lab = wireless_qemu_lab
 
     def refuse_remote_profile(members):
-        assert [(member["endpoint"], member["role"], member["attachment"]) for member in members] == [
-            ("radio0", "ap", "vwifi-ath9k")
+        assert [(member["endpoint"], member["attachment"]) for member in members] == [
+            ("radio0", "vwifi-ath9k")
         ]
+        assert "role" not in members[0]
         raise NodeRuntimeError("Worker profile does not match")
 
     with pytest.raises(NodeRuntimeError, match="Worker profile does not match"):

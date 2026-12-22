@@ -135,6 +135,7 @@ from app.services.template_service import (
     paired_dynamips_config,
     render_interface_name,
 )
+from app.services.wireless_area import area_candidate_node_ids, reconcile_areas
 from app.services.ws_hub import ws_hub
 
 from app.openapi import COMMON_RESPONSES
@@ -5134,6 +5135,22 @@ def _wireless_validation_error(message: str) -> JSONResponse:
     )
 
 
+def _has_wireless_areas(domains: list[dict]) -> bool:
+    return any(isinstance(domain, dict) and "area" in domain for domain in domains)
+
+
+def _reconcile_wireless_areas(
+    data: dict, domains: list[dict], *, moved: set[int] | None,
+) -> tuple[list[dict], list[dict]]:
+    lab_id = str(data.get("id") or "").strip()
+    blocked = {
+        node_id
+        for node_id in area_candidate_node_ids(data, domains, moved=moved)
+        if (lab_id and cluster_service.is_starting(lab_id, node_id)) or _node_is_running(data, node_id)
+    }
+    return reconcile_areas(data, domains, moved=moved, blocked=blocked)
+
+
 @router.put("/{lab_path:path}/wireless", dependencies=[LAB_ACCESS], summary="Update wireless domains")
 async def put_wireless(
     lab_path: str,
@@ -5151,6 +5168,7 @@ async def put_wireless(
 
     normalized = _normalize_relative_lab_path(scoped_path)
     raw_domains = body["wireless_domains"]
+    area_notices: list[dict] = []
 
     should_sync = False
     sync_snapshot: dict[str, Any] | None = None
@@ -5183,15 +5201,20 @@ async def put_wireless(
                 },
             )
 
+        old_domains = wireless.sanitize_domains(data.get("wireless_domains"))
+        candidate_domains = raw_domains
         endpoints_by_node: dict[int, dict[str, dict[str, Any]]] = {}
         try:
+            if _has_wireless_areas(raw_domains) or _has_wireless_areas(old_domains):
+                candidate_domains, area_notices = await asyncio.to_thread(
+                    _reconcile_wireless_areas, data, raw_domains, moved=None,
+                )
             validated = await asyncio.to_thread(
-                wireless.validate_domains, data, raw_domains, endpoints_by_node=endpoints_by_node,
+                wireless.validate_domains, data, candidate_domains, endpoints_by_node=endpoints_by_node,
             )
         except ValueError as exc:
             return _wireless_validation_error(str(exc))
 
-        old_domains = wireless.sanitize_domains(data.get("wireless_domains"))
         non_empty = wireless.non_empty_deleted_domains(old_domains, validated)
         if non_empty:
             label = non_empty[0].get("name") or non_empty[0].get("id")
@@ -5308,6 +5331,7 @@ async def put_wireless(
             "revision": lab.revision,
             "available": available,
             "status": status,
+            **({"area_notices": area_notices} if area_notices else {}),
         },
     }
 
@@ -5357,6 +5381,8 @@ async def put_layout(
 
     affected_nodes: list[int] = []
     affected_networks: list[int] = []
+    changed_domains: list[dict] | None = None
+    area_notices: list[dict] = []
     sync_snapshot: dict[str, Any] | None = None
     sync_revision = 0
     lab_id = ""
@@ -5388,24 +5414,29 @@ async def put_layout(
                 },
             )
 
-        distance_nodes = {
-            member["node_id"]
-            for domain in data.get("wireless_domains") or []
+        node_updates = body.get("nodes") or []
+        nodes = data.get("nodes") or {}
+        domains = (data.get("wireless_domains") or []) if node_updates else []
+        has_areas = _has_wireless_areas(domains)
+        old_positions = {
+            str(member["node_id"]): {"left": node.get("left"), "top": node.get("top")}
+            for domain in domains
             if isinstance(domain, dict) and domain.get("mode") == "distance"
             for member in domain.get("members") or []
             if isinstance(member, dict) and isinstance(member.get("node_id"), int)
+            if isinstance(node := nodes.get(str(member["node_id"])), dict)
         }
-        old_positions = {
-            nid: ((data.get("nodes") or {}).get(str(nid)) or {}).get("left")
-            for nid in distance_nodes
-        }
-        old_tops = {
-            nid: ((data.get("nodes") or {}).get(str(nid)) or {}).get("top")
-            for nid in distance_nodes
-        }
+        has_distance_members = bool(old_positions)
+
+        if has_areas:
+            for entry in body.get("nodes") or []:
+                if isinstance(entry, dict):
+                    key = str(entry.get("id"))
+                    if key not in old_positions and isinstance(nodes.get(key), dict):
+                        old_positions[key] = {"left": nodes[key].get("left"), "top": nodes[key].get("top")}
 
         position_groups = (
-            ("node", body.get("nodes") or [], data.get("nodes") or {}, affected_nodes),
+            ("node", body.get("nodes") or [], nodes, affected_nodes),
             ("network", body.get("networks") or [], data.get("networks") or {}, affected_networks),
         )
         if strict_positions and any(
@@ -5419,27 +5450,49 @@ async def put_layout(
             })
 
         originals = {}
-        for kind, entries, records, affected in position_groups:
-            for entry in entries:
-                entry_id = entry.get("id")
-                if entry_id is None:
-                    continue
-                record = records.get(str(entry_id))
-                if not isinstance(record, dict):
-                    continue
-                target_id = int(entry_id)
-                if expected_lab_id is not None and (kind, target_id) not in originals:
-                    originals[kind, target_id] = (record, _layout_position(record))
-                if "left" in entry:
-                    record["left"] = int(entry["left"])
-                if "top" in entry:
-                    record["top"] = int(entry["top"])
-                affected.append(target_id)
+        try:
+            for kind, entries, records, affected in position_groups:
+                for entry in entries:
+                    entry_id = entry.get("id")
+                    if entry_id is None:
+                        continue
+                    record = records.get(str(entry_id))
+                    if not isinstance(record, dict):
+                        continue
+                    target_id = int(entry_id)
+                    if expected_lab_id is not None and (kind, target_id) not in originals:
+                        originals[kind, target_id] = (record, _layout_position(record))
+                    if "left" in entry:
+                        record["left"] = int(entry["left"])
+                    if "top" in entry:
+                        record["top"] = int(entry["top"])
+                    affected.append(target_id)
+        except (TypeError, ValueError, OverflowError):
+            return _json_error(422, {"code": 422, "status": "fail", "message": "Invalid layout coordinates or IDs."})
 
         for (kind, target_id), (record, before) in originals.items():
             after = _layout_position(record)
             if before is not None and after is not None and before != after:
                 positions.append({"kind": kind, "id": target_id, "before": before, "after": after})
+
+        if has_areas:
+            moved = {
+                int(key)
+                for key, previous in old_positions.items()
+                if previous["left"] != nodes[key].get("left") or previous["top"] != nodes[key].get("top")
+            }
+            if moved:
+                old_domains = wireless.sanitize_domains(domains)
+                try:
+                    candidate_domains, area_notices = await asyncio.to_thread(
+                        _reconcile_wireless_areas, data, old_domains, moved=moved,
+                    )
+                    if candidate_domains != old_domains:
+                        validated = await asyncio.to_thread(wireless.validate_domains, data, candidate_domains)
+                        data["wireless_domains"] = validated
+                        changed_domains = wireless.sanitize_domains(validated)
+                except ValueError as exc:
+                    return _wireless_validation_error(str(exc))
 
         if isinstance(body.get("viewport"), dict):
             data["viewport"] = {**(data.get("viewport") or {}), **body["viewport"]}
@@ -5449,20 +5502,14 @@ async def put_layout(
 
         data.pop("topology", None)
         committed_revision = lab.save()
-        saved_revision = committed_revision
 
-        sync_req = wireless.distance_sync_snapshot(
-            {
-                "nodes": {
-                    str(nid): {"left": old_positions[nid], "top": old_tops[nid]}
-                    for nid in distance_nodes
-                }
-            },
-            data,
-            int(saved_revision or _lab_revision(data)),
-        )
-        if sync_req is not None:
-            sync_snapshot, sync_revision = sync_req
+        revision = int(committed_revision or _lab_revision(data))
+        if changed_domains is not None:
+            sync_snapshot, sync_revision = copy.deepcopy(data), revision
+        elif has_distance_members:
+            sync_req = wireless.distance_sync_snapshot({"nodes": old_positions}, data, revision)
+            if sync_req is not None:
+                sync_snapshot, sync_revision = sync_req
 
     sync_status: dict[str, Any] | None = None
     if sync_snapshot is not None:
@@ -5488,6 +5535,17 @@ async def put_layout(
         result["positions"] = positions
     if sync_status is not None:
         result["wireless_status"] = sync_status
+    if changed_domains is not None:
+        result["wireless_domains"] = changed_domains
+        await ws_hub.publish(
+            normalized,
+            "wireless_updated",
+            {"wireless_domains": changed_domains, "revision": lab.revision, "status": sync_status},
+            rev=lab_id,
+            identity=lab_id or None,
+        )
+    if area_notices:
+        result["area_notices"] = area_notices
     return {
         "code": 200,
         "status": "success",

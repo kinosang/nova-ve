@@ -3,8 +3,6 @@
   "transport": "vwifi-ath9k",
   "receive": "guest",
   "codec": {"kind": "vwifi"},
-  "roles": {
-    "ap": {"inputs": [], "seed": {"renderer": "none"}},
-    "sta": {"inputs": [], "seed": {"renderer": "none"}}
-  }
+  "inputs": [],
+  "seed": {"renderer": "none"}
 }

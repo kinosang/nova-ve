@@ -16,6 +16,7 @@
     openAddKind: (kind: 'node' | 'network') => void;
     addPaletteItem: (item: CanvasNetworkPaletteItem) => void;
     toggleAddMenu: () => void;
+    startDrawingArea?: () => void;
   }
   export type CanvasAddMenuStep = 'closed' | 'kind' | 'item';
 </script>
@@ -34,8 +35,20 @@
   export let actions: CanvasToolbarActions;
   export let historyState: CanvasHistoryState | null = null;
   export let onHistoryTravel: (direction: CanvasHistoryDirection) => void = () => {};
+  export let draftBusy = false;
+  export let wirelessAreaEntry: {
+    available: boolean;
+    disabled: boolean;
+    busy: boolean;
+    ready: boolean;
+  } | null = null;
 
   const historyButtonClass = 'inline-flex h-8 w-8 items-center justify-center rounded-lg border border-gray-800 bg-gray-950/80 text-gray-200 transition enabled:hover:border-blue-500/40 enabled:hover:text-white focus-visible:outline focus-visible:outline-2 focus-visible:outline-blue-500 disabled:cursor-not-allowed disabled:opacity-40';
+  let addButton: HTMLButtonElement;
+
+  export function focusAddButton() {
+    addButton?.focus();
+  }
 
   $: undoLabel = historyState?.undoLabel ? `Undo ${historyState.undoLabel}` : 'Undo';
   $: redoLabel = historyState?.redoLabel ? `Redo ${historyState.redoLabel}` : 'Redo';
@@ -58,7 +71,7 @@
           on:click={actions.handleZoomIn}
           title="zoom in"
           aria-label="zoom in"
-          disabled={canvasLocked}
+          disabled={canvasLocked || draftBusy}
         >
           <ZoomIn class="h-5 w-5" />
         </button>
@@ -68,7 +81,7 @@
           on:click={actions.handleZoomOut}
           title="zoom out"
           aria-label="zoom out"
-          disabled={canvasLocked}
+          disabled={canvasLocked || draftBusy}
         >
           <ZoomOut class="h-5 w-5" />
         </button>
@@ -78,7 +91,7 @@
           on:click={actions.handleFitView}
           title="center content"
           aria-label="center content"
-          disabled={canvasLocked}
+          disabled={canvasLocked || draftBusy}
         >
           <LocateFixed class="h-5 w-5" />
         </button>
@@ -163,6 +176,20 @@
                 Choose a network container type
               </div>
             </button>
+            {#if wirelessAreaEntry?.available}
+              <button
+                type="button"
+                aria-label="Wireless Area"
+                class="block w-full rounded-xl border border-gray-800 bg-gray-950/80 px-3 py-2.5 text-left transition hover:border-blue-500/40 hover:bg-gray-900 disabled:cursor-not-allowed disabled:opacity-50"
+                disabled={wirelessAreaEntry.disabled}
+                on:click={() => actions.startDrawingArea?.()}
+              >
+                <div class="text-[11px] font-medium text-gray-100">Wireless Area</div>
+                <div class="mt-1 text-[10px] text-gray-400">
+                  {wirelessAreaEntry.ready ? 'Draw a box to group wireless radios' : 'Wireless state unavailable'}
+                </div>
+              </button>
+            {/if}
             <button
               type="button"
               class="block w-full rounded-xl border border-gray-800 bg-gray-950/80 px-3 py-2.5 text-left text-[11px] font-medium text-gray-100 transition hover:border-blue-500/40 hover:bg-gray-900 disabled:opacity-40"
@@ -196,6 +223,8 @@
         class="inline-flex h-12 w-12 items-center justify-center rounded-full border border-blue-500/40 bg-blue-500/15 text-blue-100 shadow-2xl shadow-black/30 transition hover:bg-blue-500/25"
         aria-label="Open add element menu"
         aria-expanded="false"
+        bind:this={addButton}
+        disabled={draftBusy}
         on:click={actions.toggleAddMenu}
       >
         <Plus class="h-5 w-5" />

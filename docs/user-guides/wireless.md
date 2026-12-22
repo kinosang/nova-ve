@@ -2,6 +2,15 @@
 
 A domain connects QEMU radio endpoints through a shared medium. A profile tells nova-ve how the guest exposes a radio. It cannot install a driver, turn an ordinary Ethernet port into a radio inside the guest, or implement a new PCI device.
 
+## Draw a wireless area
+
+1. In the lower-left **+** menu choose **Wireless Area**. Drag a rectangle around the devices you want to connect. Press **Esc** to cancel.
+2. Name the area and review the radios. When a stopped device's center falls inside one area, a single eligible radio can join automatically. For overlapping areas or multiple radios, choose a domain for each radio. Different radios on one device can use different domains.
+3. Save the area. Drag its title to move it or a corner to resize it. Moving a device out releases automatic assignments only. Manual assignments stay in place. Stop a running device before changing its membership.
+4. Select the area title to edit assignments or remove the rectangle while keeping the domain. Use **Wireless domains** for signal settings, credentials and domains without a rectangle.
+
+Configure AP, station, bridge or mesh operation inside the guest if its driver and software support it. A template describes how to exchange frames. It does not assign an operating mode to the radio.
+
 ## Prepare the compute host
 
 Provision a compatible external `vwifi-medium` on every host that will run wireless nodes. Check the default installation with:
@@ -20,7 +29,6 @@ extras:
   wireless_endpoints:
     - id: radio0
       profile: builtin:vwifi-ath9k@1
-      role: sta
 ```
 
 For a guest that exchanges radio frames over Ethernet or virtio serial, supply a profile instead. No custom PCI build is needed for these attachments.
@@ -46,7 +54,6 @@ extras:
   wireless_endpoints:
     - id: radio0
       profile: template:sample@1
-      role: ap
       interface_index: 1
       frequency: 2437
 ```
@@ -63,10 +70,8 @@ extras:
     "header_length": 14, "frequency": {"source": "endpoint"},
     "check_beacon": true
   },
-  "roles": {
-    "ap": {"inputs": [], "seed": {"renderer": "none"}},
-    "sta": {"inputs": [], "seed": {"renderer": "none"}}
-  }
+  "inputs": [],
+  "seed": {"renderer": "none"}
 }
 ```
 
@@ -88,9 +93,13 @@ Store the processor and seed resources beside their profile. References never fa
 
 There is no separate processor registry. New starts resolve the files and verify their content. Changing an installed file does not hot-swap an active processor. Stop and start the node to use changed files. Cluster starts verify the selected resources on the target host; a different profile digest is not interchangeable.
 
+## Migrating older profiles
+
+Remove `role` from every endpoint, including image-specific declarations. Replace the profile's `roles` object with the applicable top-level `inputs` and `seed`. If guest images need different startup files, give those configurations distinct profile names. Update processors that read the Connect event to accept only `mac` and `frequency`. Install matching files on each compute host before starting nodes.
+
 ## Guest configuration
 
-With `renderer: none` configure the guest manually. For a guest that reads a `cidata` CD, replace a role's value with, for example:
+With `renderer: none` configure the guest manually. For a guest that reads a `cidata` CD, set these two fields at the top level of the profile:
 
 ```json
 {
@@ -121,7 +130,7 @@ Export `memory`, `buffer() -> i32` and `event(kind: i32, port: i32, length: i32)
 
 | Event | Input |
 | --- | --- |
-| 1 Connect | UTF-8 JSON with `role`, `mac` and `frequency` (MHz or null) |
+| 1 Connect | UTF-8 JSON with `mac` and `frequency` (MHz or null) |
 | 2 Guest | One Ethernet packet without the transport prefix, or an arbitrary chunk of the selected serial byte stream |
 | 3 Air | Radio record as defined below |
 | 4 Timer | Empty |

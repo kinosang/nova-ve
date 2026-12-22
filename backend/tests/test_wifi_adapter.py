@@ -1104,7 +1104,7 @@ async def test_wasm_ethernet_roundtrip_scopes_metadata_and_limits_air_batches() 
                     tasks.append(asyncio.create_task(serve_endpoint({
                         "key": key, "endpoint": "radio0", "transport": "wasm",
                         "attachment": "ethernet", "interface_index": 0, "receive": "fixed", "frequency": 2412,
-                        "directory": str(directory), "mac": "02:00:00:00:00:42", "role": "ap",
+                        "directory": str(directory), "mac": "02:00:00:00:00:42",
                         "codec": {"kind": "wasm", "abi": 1, "module": "radio.wasm", "sha256": digest},
                     }, medium, stats, rate_burst=1, rate_limit_fps=0.01)))
                     reader, writer = await accepted.get()

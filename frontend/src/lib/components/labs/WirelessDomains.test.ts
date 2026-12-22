@@ -44,7 +44,6 @@ function makeNode(id: number, name: string, status: 0 | 2 = 0): NodeData {
 const filesAp = {
   id: 'radio0',
   transport: 'ethernet',
-  role: 'ap',
   profile: 'template:lab-radio@1',
   profile_digest: 'a'.repeat(64),
   attachment: 'ethernet',
@@ -71,10 +70,9 @@ const channelAp = {
   required_inputs: ['channel'],
 } satisfies WirelessEndpoint;
 
-const nativeAp = {
+const nativeRadio = {
   id: 'radio0',
   transport: 'vwifi-ath9k',
-  role: 'ap',
   profile: 'builtin:vwifi-ath9k@1',
   profile_digest: 'd'.repeat(64),
   attachment: 'vwifi-ath9k',
@@ -83,8 +81,6 @@ const nativeAp = {
   seed_trigger: null,
   required_inputs: [],
 } satisfies WirelessEndpoint;
-
-const nativeSta = { ...nativeAp, role: 'sta' } satisfies WirelessEndpoint;
 
 function seedLab(options: {
   revision?: number;
@@ -120,7 +116,7 @@ function seedLab(options: {
     wirelessDomains: options.domains ?? [],
     wirelessAvailable: options.available ?? {
       '7': [filesAp],
-      '8': [nativeSta],
+      '8': [nativeRadio],
     },
     wirelessStatus: options.status ?? {},
   });
@@ -533,13 +529,13 @@ describe('WirelessDomains editor and contracts', () => {
         '7': makeNode(7, 'N7'),
       },
       available: {
-        '1': [nativeAp],
-        '2': [nativeSta],
-        '3': [nativeSta],
-        '4': [nativeSta],
-        '5': [nativeSta],
-        '6': [nativeSta],
-        '7': [nativeSta],
+        '1': [nativeRadio],
+        '2': [nativeRadio],
+        '3': [nativeRadio],
+        '4': [nativeRadio],
+        '5': [nativeRadio],
+        '6': [nativeRadio],
+        '7': [nativeRadio],
       },
       domains: [
         {
@@ -1250,7 +1246,7 @@ describe('WirelessDomains editor and contracts', () => {
           filesAp,
           { ...filesAp, id: 'same-nic', transport: 'wasm', receive: 'guest' },
           { ...filesAp, id: 'free-nic', interface_index: 1 },
-          { ...nativeAp, id: 'serial', profile: 'template:serial-radio@1', transport: 'wasm', attachment: 'virtio-serial' },
+          { ...nativeRadio, id: 'serial', profile: 'template:serial-radio@1', transport: 'wasm', attachment: 'virtio-serial' },
         ],
       },
     });
@@ -1377,6 +1373,24 @@ describe('WirelessDomains editor and contracts', () => {
     ]);
   });
 
+  it('keeps the frame and automatic membership when saving an unchanged radio in advanced settings', async () => {
+    const domain: WirelessDomain = {
+      id: 'floor', name: 'Floor', mode: 'fixed', meters_per_unit: 0.1,
+      area: { left: 400, top: 100, width: 200, height: 160 },
+      members: [{ node_id: 8, endpoint: 'radio0', auto: true }],
+    };
+    seedLab({ revision: 3, domains: [domain] });
+    fetchMock.mockResolvedValue(jsonResponse(200, {
+      code: 200, status: 'success',
+      data: { wireless_domains: [domain], revision: 4, available: { '8': [nativeRadio] }, status: {} },
+    }));
+    render(WirelessDomains, { props: { labId: 'Shared/wireless-test.json' } });
+    await fireEvent.click(screen.getByTestId('wireless-member-edit-8-radio0'));
+    await fireEvent.click(screen.getByRole('button', { name: 'Save member' }));
+    const [, submit] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(JSON.parse(String(submit.body)).wireless_domains).toEqual([domain]);
+  });
+
   it('disables file rendering when clearing SSID while retaining channel, security and the saved key', async () => {
     const domain: WirelessDomain = {
       id: 'd1', name: 'Floor 1', mode: 'fixed', meters_per_unit: 0.1,
@@ -1414,7 +1428,7 @@ describe('WirelessDomains editor and contracts', () => {
   it('adds a radio-only AP without sending seed fields or touching the other radio’s saved key', async () => {
     const available = {
       '7': [securedAp],
-      '9': [nativeAp],
+      '9': [nativeRadio],
     };
     const domain: WirelessDomain = {
       id: 'd1', name: 'Floor 1', mode: 'fixed', meters_per_unit: 0.1,

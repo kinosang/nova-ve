@@ -96,28 +96,27 @@ def wifi_env(monkeypatch):
         for name in ("wlan-native", "wlan-eth", "wlan-configurable"):
             native = name == "wlan-native"
             reference = "builtin:vwifi-ath9k@1" if native else "template:radio@1"
-            endpoint = {"id": "radio0", "profile": reference, "role": "ap"}
+            endpoint = {"id": "radio0", "profile": reference}
             if not native:
                 endpoint["interface_index"] = 2
                 if name == "wlan-configurable":
-                    role = {
-                        "inputs": ["ssid", "channel", "security", "psk"],
-                        "seed": {"renderer": "files", "trigger": "ssid", "files": {"radio.json": "radio.json"}},
-                    }
+                    inputs = ["ssid", "channel", "security", "psk"]
+                    seed = {"renderer": "files", "trigger": "ssid", "files": {"radio.json": "radio.json"}}
                 else:
-                    role = {"inputs": [], "seed": {"renderer": "none"}}
+                    inputs = []
+                    seed = {"renderer": "none"}
                 profiles = templates_dir / "qemu" / name / "wireless_profiles"
                 profiles.mkdir(parents=True)
                 (profiles / "radio@1.json").write_text(
                     json.dumps({
                         "attachment": "ethernet", "transport": "ethernet", "receive": "fixed",
-                        "default_frequency": 2412, "codec": _ETHERNET_CODEC, "roles": {"ap": role},
+                        "default_frequency": 2412, "codec": _ETHERNET_CODEC, "inputs": inputs, "seed": seed,
                     }),
                     encoding="utf-8",
                 )
                 if name == "wlan-configurable":
                     (profiles / "radio.json").write_text(
-                        json.dumps({field: f"${{{field}}}" for field in role["inputs"]}),
+                        json.dumps({field: f"${{{field}}}" for field in inputs}),
                         encoding="utf-8",
                     )
             (templates_dir / "qemu" / f"{name}.yml").write_text(
@@ -893,6 +892,8 @@ def test_join_uses_the_launch_profile_snapshot(wifi_env, monkeypatch):
         worker = workers[("lab-snapshot", "dom1")]
         assert worker.endpoints["7:radio0"]["profile_digest"] == snapshot[0]["profile_digest"]
         assert runtime["endpoints"][0]["profile_digest"] == snapshot[0]["profile_digest"]
+        assert "role" not in worker.endpoints["7:radio0"]
+        assert "role" not in runtime["endpoints"][0]
     finally:
         for worker in workers.values():
             worker.close()
@@ -941,14 +942,14 @@ def wasm_serial_lab(wifi_env):
     template_dir = wifi_env.TEMPLATES_DIR / "qemu"
     (template_dir / "wlan-serial.yml").write_text(json.dumps({
         "type": "qemu", "name": "wlan-serial", "ethernet": 3,
-        "extras": {"wireless_endpoints": [{"id": "radio0", "profile": "template:radio@1", "role": "ap"}]},
+        "extras": {"wireless_endpoints": [{"id": "radio0", "profile": "template:radio@1"}]},
     }))
     profiles = template_dir / "wlan-serial" / "wireless_profiles"
     profiles.mkdir(parents=True)
     (profiles / "radio@1.json").write_text(json.dumps({
         "attachment": "virtio-serial", "transport": "wasm", "receive": "guest",
         "codec": {"kind": "wasm", "abi": 1, "module": "radio.wasm", "ports": ["control", "frames"]},
-        "roles": {"ap": {"inputs": [], "seed": {"renderer": "none"}}},
+        "inputs": [], "seed": {"renderer": "none"},
     }))
     source = profiles / "radio.wasm"
     source.write_bytes(module)
@@ -1376,7 +1377,7 @@ def test_serial_reconciliation_retires_only_stale_same_node_endpoint(
     template_path = wifi_env.TEMPLATES_DIR / "qemu" / "wlan-serial.yml"
     template = json.loads(template_path.read_text())
     template["extras"]["wireless_endpoints"].append({
-        "id": "monitor", "profile": "template:monitor@1", "role": "ap",
+        "id": "monitor", "profile": "template:monitor@1",
     })
     template_path.write_text(json.dumps(template))
 
@@ -2295,7 +2296,7 @@ def test_integration_real_worker_in_isolated_netns_no_external_listener():
                 directory.mkdir()
                 endpoint = {
                     "node_id": node, "endpoint": "radio0", "key": f"{node}:radio0",
-                    "role": "ap" if node == 7 else "sta", "transport": "vwifi-ath9k",
+                    "transport": "vwifi-ath9k",
                     "domain_id": "radio", "directory": str(directory),
                     "socket": str(directory / "radio0.sock"),
                     "attachment": "vwifi-ath9k", "receive": "guest", "codec": {"kind": "vwifi"},

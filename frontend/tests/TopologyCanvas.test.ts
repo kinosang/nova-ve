@@ -28,8 +28,10 @@ vi.mock('@xyflow/svelte', async () => {
     Background: LeafStub,
     MiniMap: LeafStub,
     Panel: SlotStub,
+    ViewportPortal: SlotStub,
     useStore: () => ({ viewport: writable({ x: 0, y: 0, zoom: 1 }) }),
     useSvelteFlow: () => ({
+      viewport: writable({ x: 0, y: 0, zoom: 1 }),
       fitView: vi.fn(async () => {}),
       screenToFlowPosition: vi.fn((point: { x: number; y: number }, options?: unknown) => {
         flowPositionCalls.push({ point, options });
@@ -967,6 +969,22 @@ describe('TopologyCanvas lab controls', () => {
     expect(screen.getByRole('group', { name: 'Lab controls' })).toBeInTheDocument();
     expect(screen.getByRole('dialog', { name: 'Port info for eth0' })).toBeVisible();
     expect(screen.getByTestId('svelte-flow-mock')).toBe(topology);
+  });
+
+  it('cancels area drawing without changing the lab and blocks re-entry after locking', async () => {
+    renderCanvas({ '1': makeNode(1, 'edge-a', 0, capabilities) });
+    const add = () => screen.getByRole('button', { name: 'Open add element menu' });
+    const area = () => screen.getByRole('button', { name: 'Wireless Area' });
+    await fireEvent.click(add());
+    await fireEvent.click(area());
+    const surface = screen.getByTestId('wireless-area-draw-surface');
+    await fireEvent.keyDown(surface, { key: 'Escape' });
+    await waitFor(() => expect(add()).toHaveFocus());
+    expect(screen.queryByTestId('wireless-area-draw-surface')).not.toBeInTheDocument();
+    expect(get(labState).wirelessDomains).toEqual([]);
+    await fireEvent.click(screen.getByRole('button', { name: 'lock canvas' }));
+    await fireEvent.click(add());
+    expect(area()).toBeDisabled();
   });
 
   it('opens node context menus and configuration dialogs in Zen mode', async () => {

@@ -441,6 +441,7 @@ function normalizeWirelessSnapshot(
 ): WirelessSnapshot {
   return {
     wireless_domains: Array.isArray(data?.wireless_domains) ? data.wireless_domains : [],
+    ...(Array.isArray(data?.area_notices) ? { area_notices: data.area_notices } : {}),
     revision: typeof data?.revision === 'number' ? data.revision : fallbackRevision,
     available: data?.available && typeof data.available === 'object' ? data.available : {},
     status: data?.status && typeof data.status === 'object' ? data.status : {},
