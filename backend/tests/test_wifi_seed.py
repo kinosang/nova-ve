@@ -23,13 +23,12 @@ def seed_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     templates_dir = tmp_path / "templates"
     qemu_dir = templates_dir / "qemu"
     qemu_dir.mkdir(parents=True)
-    for role in ("ap", "sta"):
-        (qemu_dir / f"native-{role}.yml").write_text(yaml.safe_dump({
-            "type": "qemu", "name": f"Native {role}", "ethernet": 1,
-            "extras": {"wireless_endpoints": [
-                {"id": "radio0", "profile": "builtin:vwifi-ath9k@1", "role": role},
-            ]},
-        }), encoding="utf-8")
+    (qemu_dir / "native-radio.yml").write_text(yaml.safe_dump({
+        "type": "qemu", "name": "Native Radio", "ethernet": 1,
+        "extras": {"wireless_endpoints": [
+            {"id": "radio0", "profile": "builtin:vwifi-ath9k@1"},
+        ]},
+    }), encoding="utf-8")
     images_dir = tmp_path / "images"
     data_dir = tmp_path / "data"
     images_dir.mkdir(parents=True)
@@ -91,14 +90,16 @@ def _qemu_node(node_id: int, template: str) -> dict:
     }
 
 
-def _native_node(node_id: int = 1, role: str = "ap") -> dict:
-    return _qemu_node(node_id, f"native-{role}")
+def _native_node(node_id: int = 1) -> dict:
+    return _qemu_node(node_id, "native-radio")
 
 
-def _custom_seed_node(seed_env, tmp_path: Path, declarations: dict, *, role: str = "ap") -> dict:
+def _custom_seed_node(
+    seed_env, tmp_path: Path, declarations: dict, *, template: str = "sample-radio", node_id: int = 1,
+) -> dict:
     template_root = tmp_path / "user-templates"
     qemu_dir = template_root / "qemu"
-    profiles_dir = qemu_dir / "sample-radio" / "wireless_profiles"
+    profiles_dir = qemu_dir / template / "wireless_profiles"
     profiles_dir.mkdir(parents=True, exist_ok=True)
     endpoints = []
     for index, (name, (inputs, filename, content)) in enumerate(declarations.items()):
@@ -118,22 +119,17 @@ def _custom_seed_node(seed_env, tmp_path: Path, declarations: dict, *, role: str
                     "frequency": {"source": "endpoint"},
                     "check_beacon": False,
                 },
-                "roles": {
-                    role: {
-                        "inputs": inputs,
-                        "seed": {"renderer": "files", "trigger": "ssid", "files": {filename: source}},
-                    },
-                },
+                "inputs": inputs,
+                "seed": {"renderer": "files", "trigger": "ssid", "files": {filename: source}},
             }),
             encoding="utf-8",
         )
         endpoints.append({
             "id": name,
             "profile": f"template:{name}@1",
-            "role": role,
             "interface_index": index,
         })
-    (qemu_dir / "sample-radio.yml").write_text(
+    (qemu_dir / f"{template}.yml").write_text(
         yaml.safe_dump({
             "type": "qemu",
             "name": "Sample Radio",
@@ -145,26 +141,22 @@ def _custom_seed_node(seed_env, tmp_path: Path, declarations: dict, *, role: str
     seed_env.USER_TEMPLATES_DIR = template_root
     invalidate_template_cache()
     return {
-        **_qemu_node(1, "sample-radio"),
+        **_qemu_node(node_id, template),
         "ethernet": len(endpoints),
         "interfaces": [{"index": idx, "name": f"eth{idx}"} for idx in range(len(endpoints))],
         "extras": {"firstmac": "50:00:00:00:01:00"},
     }
 
 
-def _sample_seed_node(seed_env, tmp_path: Path, *, role: str = "ap", wpa2: bool = False) -> dict:
-    if wpa2:
-        inputs = ["ssid", "security", "psk"]
-        content = '{"ssid":"${ssid}","security":"${security}","psk":"${psk}"}'
-        filename = "radio.json"
-    else:
-        inputs = ["ssid", "channel", "security"] if role == "ap" else ["ssid", "security"]
-        content = "ssid=${ssid}\n" + ("channel=${channel}\n" if role == "ap" else "") + "security=${security}\n"
-        filename = "radio.cfg"
-    node = _custom_seed_node(seed_env, tmp_path, {"radio0": (inputs, filename, content)}, role=role)
-    if role == "sta":
-        node["id"] = 2
-    return node
+def _sample_seed_node(seed_env, tmp_path: Path, *, config: str = "channel", node_id: int = 1) -> dict:
+    declarations = {
+        "channel": (["ssid", "channel", "security"], "radio.cfg", "ssid=${ssid}\nchannel=${channel}\nsecurity=${security}\n"),
+        "network": (["ssid", "security"], "radio.cfg", "ssid=${ssid}\nsecurity=${security}\n"),
+        "wpa2": (["ssid", "security", "psk"], "radio.json", '{"ssid":"${ssid}","security":"${security}","psk":"${psk}"}'),
+    }
+    return _custom_seed_node(
+        seed_env, tmp_path, {"radio0": declarations[config]}, template=f"sample-{config}", node_id=node_id,
+    )
 
 
 def _capture_genisoimage(monkeypatch: pytest.MonkeyPatch, captured: list[dict[str, str]]) -> None:
@@ -248,7 +240,6 @@ def test_serial_args_reject_endpoint_path_components(tmp_path: Path):
 
 
 def test_seed_for_node_returns_none_without_wireless_domain_or_without_ssid(seed_env, tmp_path: Path):
-    """Integration: nodes outside wireless domains or AP/STA without SSID emit no seed and preserve user ISOs."""
     img_dir = seed_env.IMAGES_DIR / "qemu" / "sample-image"
     img_dir.mkdir(parents=True)
     user_iso = img_dir / "cdrom.iso"
@@ -279,50 +270,34 @@ def test_radio_only_profile_preserves_user_optical_media(seed_env, tmp_path: Pat
     assert iso.read_bytes() == b"USER-ISO"
 
 
-def test_seed_for_node_rejects_incomplete_ap_or_sta_seed_and_invalid_lengths(
-    seed_env, tmp_path: Path
-):
-    """Integration: AP requires channel and security when SSID is set, STA requires security, and limits are enforced."""
-    ap_no_channel = _wireless_lab(
-        nodes={"1": _sample_seed_node(seed_env, tmp_path)},
-        members=[{"node_id": 1, "endpoint": "radio0", "ssid": "LabNet", "security": "open"}],
+@pytest.mark.parametrize(
+    ("config", "fields", "error"),
+    [
+        ("channel", {"security": "open"}, "channel"),
+        ("channel", {"channel": 6}, "security"),
+        ("network", {}, "security"),
+        ("channel", {"ssid": "\u4e2d" * 11, "channel": 6, "security": "open"}, "32 UTF-8 bytes"),
+    ],
+)
+def test_seed_for_node_rejects_missing_profile_inputs_and_oversized_ssid(seed_env, tmp_path, config, fields, error):
+    lab = _wireless_lab(
+        nodes={"1": _sample_seed_node(seed_env, tmp_path, config=config)},
+        members=[{"node_id": 1, "endpoint": "radio0", "ssid": "LabNet", **fields}],
     )
-    with pytest.raises(ValueError, match="channel"):
-        wifi_seed.seed_for_node(ap_no_channel, 1, tmp_path / "ap1")
+    with pytest.raises(ValueError, match=error):
+        wifi_seed.seed_for_node(lab, 1, tmp_path / "work")
 
-    ap_no_security = _wireless_lab(
-        nodes={"1": _sample_seed_node(seed_env, tmp_path)},
-        members=[{"node_id": 1, "endpoint": "radio0", "ssid": "LabNet", "channel": 6}],
-    )
-    with pytest.raises(ValueError, match="security"):
-        wifi_seed.seed_for_node(ap_no_security, 1, tmp_path / "ap2")
 
-    sta_no_security = _wireless_lab(
-        nodes={"2": _sample_seed_node(seed_env, tmp_path, role="sta")},
-        members=[{"node_id": 2, "endpoint": "radio0", "ssid": "LabNet"}],
-    )
-    with pytest.raises(ValueError, match="security"):
-        wifi_seed.seed_for_node(sta_no_security, 2, tmp_path / "sta1")
-
-    # 11 3-byte UTF-8 characters = 33 bytes (> 32-byte 802.11 SSID limit).
-    utf8_ssid = "\u4e2d" * 11
-    ap_long_utf8 = _wireless_lab(
-        nodes={"1": _sample_seed_node(seed_env, tmp_path)},
-        members=[{"node_id": 1, "endpoint": "radio0", "ssid": utf8_ssid, "channel": 6, "security": "open"}],
-    )
-    with pytest.raises(ValueError, match="32 UTF-8 bytes"):
-        wifi_seed.seed_for_node(ap_long_utf8, 1, tmp_path / "ap-utf8")
-
-    # WPA2 passphrases outside 8-63 printable ASCII bytes fail before generating config.
-    ap_wpa2 = _wireless_lab(
-        nodes={"1": _sample_seed_node(seed_env, tmp_path, wpa2=True)},
+@pytest.mark.parametrize("bad_psk", ["short7", "x" * 64])
+def test_seed_for_node_rejects_out_of_bounds_passphrase(seed_env, tmp_path, bad_psk):
+    lab = _wireless_lab(
+        nodes={"1": _sample_seed_node(seed_env, tmp_path, config="wpa2")},
         members=[
             {"node_id": 1, "endpoint": "radio0", "ssid": "LabNet", "security": "wpa2", "psk_saved": True}
         ],
     )
-    for bad_psk in ("short7", "x" * 64):
-        with pytest.raises(ValueError, match="8-63 printable ASCII"):
-            wifi_seed.seed_for_node(ap_wpa2, 1, tmp_path / "ap-psk", secrets={"radio0": bad_psk})
+    with pytest.raises(ValueError, match="8-63 printable ASCII"):
+        wifi_seed.seed_for_node(lab, 1, tmp_path / "work", secrets={"radio0": bad_psk})
 
 
 def test_custom_ethernet_seeds_select_inputs_per_endpoint_and_merge_active_files(seed_env, tmp_path, monkeypatch):
@@ -537,13 +512,13 @@ def test_seed_for_node_reuses_iso_until_rendered_config_changes(
         nodes={"1": _sample_seed_node(seed_env, tmp_path)},
         members=[{"node_id": 1, "endpoint": "radio0", "ssid": "NetA", "channel": 6, "security": "open"}],
     )
-    ap_dir = tmp_path / "ap"
-    assert wifi_seed.seed_for_node(lab, 1, ap_dir) == ap_dir / "seed.iso"
-    wifi_seed.seed_for_node(lab, 1, ap_dir)
+    work_dir = tmp_path / "work"
+    assert wifi_seed.seed_for_node(lab, 1, work_dir) == work_dir / "seed.iso"
+    wifi_seed.seed_for_node(lab, 1, work_dir)
     assert len(captured) == 1
 
     lab["wireless_domains"][0]["members"][0]["ssid"] = "NetB"
-    wifi_seed.seed_for_node(lab, 1, ap_dir)
+    wifi_seed.seed_for_node(lab, 1, work_dir)
     assert len(captured) == 2
     assert captured == [
         {"radio.cfg": "ssid=NetA\nchannel=6\nsecurity=open\n"},
@@ -573,7 +548,7 @@ def test_seed_uses_launch_member_snapshot_when_lab_membership_changes(seed_env, 
 
 def test_secret_collection_uses_launch_snapshot_instead_of_current_members(seed_env, tmp_path):
     lab = _wireless_lab(
-        nodes={"2": _sample_seed_node(seed_env, tmp_path, role="sta", wpa2=True)},
+        nodes={"2": _sample_seed_node(seed_env, tmp_path, config="wpa2", node_id=2)},
         members=[{"node_id": 2, "endpoint": "radio0", "ssid": "PlannedNet", "security": "wpa2"}],
     )
     wireless.set_psk(lab["id"], 2, "radio0", "planned-secret")
@@ -603,7 +578,7 @@ def test_seed_for_node_preserves_and_conflicts_on_user_or_replaced_iso(
         members=[{"node_id": 1, "endpoint": "radio0", "ssid": "LabNet", "channel": 6, "security": "open"}],
     )
     with pytest.raises(wifi_seed.SeedConflictError, match="cdrom.iso"):
-        wifi_seed.seed_for_node(lab, 1, tmp_path / "ap-work")
+        wifi_seed.seed_for_node(lab, 1, tmp_path / "work")
     assert user_iso.read_bytes() == b"USER-ISO"
     assert captured == []
 
@@ -657,7 +632,7 @@ def test_optical_inspection_failure_omits_private_path(seed_env, tmp_path, monke
 
 
 def test_seed_rejects_missing_remote_key_and_multiline_stored_key(seed_env, tmp_path):
-    node = _sample_seed_node(seed_env, tmp_path, role="sta", wpa2=True)
+    node = _sample_seed_node(seed_env, tmp_path, config="wpa2", node_id=2)
     lab = _wireless_lab(
         nodes={"2": node},
         members=[{"node_id": 2, "endpoint": "radio0", "ssid": "LabNet", "security": "wpa2"}],
@@ -679,7 +654,7 @@ def test_seed_for_node_builds_real_cidata_iso_with_private_permissions(seed_env,
         nodes={"1": _sample_seed_node(seed_env, tmp_path)},
         members=[{"node_id": 1, "endpoint": "radio0", "ssid": "RealIso", "channel": 6, "security": "open"}],
     )
-    work_dir = tmp_path / "real-ap"
+    work_dir = tmp_path / "work"
     iso_path = wifi_seed.seed_for_node(lab, 1, work_dir)
     assert iso_path is not None and iso_path.is_file()
     if os.name == "posix":
@@ -705,7 +680,7 @@ def test_launch_keeps_the_radio_mac_when_an_unjoined_endpoint_is_inserted(seed_e
     declarations = payload["extras"]["wireless_endpoints"]
     payload["ethernet"] = 4
     declarations[0]["interface_index"] = 3
-    declarations.append({"id": "radio0", "role": "ap", "profile": "builtin:vwifi-ath9k@1"})
+    declarations.append({"id": "radio0", "profile": "builtin:vwifi-ath9k@1"})
 
     def publish():
         template.write_text(yaml.safe_dump(payload), encoding="utf-8")
@@ -726,8 +701,8 @@ def test_selected_mac_allocation_preserves_ordinal_without_unjoined_profile(seed
     template = qemu_dir / "sample-radio.yml"
     payload = yaml.safe_load(template.read_text(encoding="utf-8"))
     payload["extras"]["wireless_endpoints"].extend([
-        {"id": "radio0", "role": "ap", "profile": "builtin:vwifi-ath9k@1"},
-        {"id": "radio1", "role": "ap", "profile": "builtin:vwifi-ath9k@1"},
+        {"id": "radio0", "profile": "builtin:vwifi-ath9k@1"},
+        {"id": "radio1", "profile": "builtin:vwifi-ath9k@1"},
     ])
     template.write_text(yaml.safe_dump(payload), encoding="utf-8")
     invalidate_template_cache()
@@ -761,7 +736,7 @@ def test_mac_reservation_uses_wired_indices_for_ethernet_and_unique_addresses_fo
     invalidate_template_cache()
 
     lab = _wireless_lab(
-        nodes={"1": _native_node(), "2": _native_node(2, "sta"), "9": ethernet_node},
+        nodes={"1": _native_node(), "2": _native_node(2), "9": ethernet_node},
         members=[
             {"node_id": 1, "endpoint": "radio0"},
             {"node_id": 2, "endpoint": "radio0"},
@@ -793,14 +768,14 @@ def test_seed_for_node_does_not_reuse_stale_iso_after_interrupted_replacement(
         nodes={"1": _sample_seed_node(seed_env, tmp_path)},
         members=[{"node_id": 1, "endpoint": "radio0", "ssid": "NetA", "channel": 6, "security": "open"}],
     )
-    ap_dir = tmp_path / "ap-interrupted"
-    iso_path = wifi_seed.seed_for_node(lab, 1, ap_dir)
+    work_dir = tmp_path / "work"
+    iso_path = wifi_seed.seed_for_node(lab, 1, work_dir)
     assert iso_path is not None
     old_bytes = iso_path.read_bytes()
     old_sha = hashlib.sha256(old_bytes).hexdigest()
 
     # Simulate interruption after writing pending metadata for NetB but before replacing seed.iso.
-    meta_path = ap_dir / ".wifi-seed.json"
+    meta_path = work_dir / ".wifi-seed.json"
     meta_path.write_text(
         json.dumps(
             {
@@ -812,7 +787,7 @@ def test_seed_for_node_does_not_reuse_stale_iso_after_interrupted_replacement(
         encoding="utf-8",
     )
     lab["wireless_domains"][0]["members"][0]["ssid"] = "NetB"
-    rebuilt = wifi_seed.seed_for_node(lab, 1, ap_dir)
+    rebuilt = wifi_seed.seed_for_node(lab, 1, work_dir)
     assert rebuilt == iso_path
     assert len(captured) == 2
     assert captured[1] == {"radio.cfg": "ssid=NetB\nchannel=6\nsecurity=open\n"}
@@ -864,17 +839,17 @@ def test_seed_for_node_rejects_qemu_options_optical_overrides_in_boot_and_previe
     captured: list[dict[str, str]] = []
     _capture_genisoimage(monkeypatch, captured)
 
-    ap = _sample_seed_node(seed_env, tmp_path)
+    node = _sample_seed_node(seed_env, tmp_path)
     for opt in ("-cdrom /tmp/user.iso", "-cdrom=/tmp/user.iso", "-drive file=/tmp/user.iso,media=cdrom"):
-        ap["extras"] = {"qemu_options": opt}
+        node["extras"] = {"qemu_options": opt}
         lab = _wireless_lab(
-            nodes={"1": ap},
+            nodes={"1": node},
             members=[{"node_id": 1, "endpoint": "radio0", "ssid": "LabNet", "channel": 6, "security": "open"}],
         )
         with pytest.raises(wifi_seed.SeedConflictError, match="qemu_options"):
             wifi_seed.seed_for_node(lab, 1, Path("<work-dir>"), preview=True)
         with pytest.raises(wifi_seed.SeedConflictError, match="qemu_options"):
-            wifi_seed.seed_for_node(lab, 1, tmp_path / "ap-opt")
+            wifi_seed.seed_for_node(lab, 1, tmp_path / "work")
     assert captured == []
 
 
@@ -882,7 +857,7 @@ def test_validate_wireless_macs_checks_final_wired_nic_when_mgmt_position_is_las
     seed_env,
 ):
     """Integration: mgmt_nic_position='last' occupies index=ethernet, so NIC ethernet-1 remains wired and checked."""
-    ap = _native_node()
+    radio = _native_node()
     wired_node = {
         "id": 5,
         "name": "router5",
@@ -893,7 +868,7 @@ def test_validate_wireless_macs_checks_final_wired_nic_when_mgmt_position_is_las
         "extras": {"mgmt_access": "true", "mgmt_nic_position": "last", "firstmac": "00:00:00:00:00:00"},
     }
     lab = _wireless_lab(
-        nodes={"1": ap, "5": wired_node},
+        nodes={"1": radio, "5": wired_node},
         members=[{"node_id": 1, "endpoint": "radio0"}],
     )
     radio_mac = wifi_seed.endpoint_mac(lab, 1, "radio0")

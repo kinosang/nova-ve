@@ -56,14 +56,17 @@ def _plain_user(username: str = "alice") -> UserRead:
     )
 
 
-def _write_radio_profile(root, name, *, receive="guest", frequency=None, framing=None, roles):
+def _write_radio_profile(root, name, *, inputs, seed, receive="guest", frequency=None, framing=None):
     root.mkdir(parents=True, exist_ok=True)
     codec = {
         "kind": "ethernet", "format": "sample", "ethertype": 0x88B5,
         "header_length": 14, "frequency": {"source": "endpoint"}, "check_beacon": True,
         **(framing or {}),
     }
-    profile = {"transport": "ethernet", "attachment": "ethernet", "receive": receive, "codec": codec, "roles": roles}
+    profile = {
+        "transport": "ethernet", "attachment": "ethernet", "receive": receive, "codec": codec,
+        "inputs": inputs, "seed": seed,
+    }
     if frequency is not None:
         profile["default_frequency"] = frequency
     (root / f"{name}@1.json").write_text(json.dumps(profile), encoding="utf-8")
@@ -82,37 +85,37 @@ def _write_radio_template(qemu_dir, name, ethernet, declarations):
 def _write_templates(templates_dir) -> None:
     qemu_dir = templates_dir / "qemu"
     qemu_dir.mkdir(parents=True)
-    for role in ("ap", "sta"):
-        name = f"configurable-{role}"
+    for name, channel_fields in (
+        ("configurable-channel", {"channel": "${channel}"}),
+        ("configurable-network", {}),
+    ):
         _write_radio_template(qemu_dir, name, 1, [
-            {"id": "radio0", "profile": "template:config@1", "role": role, "interface_index": 0},
+            {"id": "radio0", "profile": "template:config@1", "interface_index": 0},
         ])
         root = qemu_dir / name / "wireless_profiles"
         seed = {"renderer": "files", "trigger": "ssid", "files": {"radio.json": "radio.in"}}
-        _write_radio_profile(root, "config", frequency=2412, roles={
-            role: {"inputs": ["ssid", "channel", "security", "psk"], "seed": seed},
-        })
-        resource = {"network": "${ssid}", "security": "${security}"}
-        if role == "ap":
-            resource["channel"] = "${channel}"
+        _write_radio_profile(root, "config", frequency=2412, inputs=["ssid", "channel", "security", "psk"], seed=seed)
+        resource = {"network": "${ssid}", "security": "${security}", **channel_fields}
         (root / "radio.in").write_text(json.dumps(resource), encoding="utf-8")
 
     _write_radio_template(qemu_dir, "dual-radio", 4, [
-        {"id": "radio0", "profile": "template:fixed@1", "role": "ap", "interface_index": 2, "frequency": 5745},
-        {"id": "radio1", "profile": "template:fixed@1", "role": "ap", "interface_index": 3, "frequency": 2412},
+        {"id": "radio0", "profile": "template:fixed@1", "interface_index": 2, "frequency": 5745},
+        {"id": "radio1", "profile": "template:fixed@1", "interface_index": 3, "frequency": 2412},
     ])
-    _write_radio_profile(qemu_dir / "dual-radio" / "wireless_profiles", "fixed", receive="fixed", roles={
-        "ap": {"inputs": [], "seed": {"renderer": "none"}},
-    })
+    _write_radio_profile(
+        qemu_dir / "dual-radio" / "wireless_profiles", "fixed",
+        receive="fixed", inputs=[], seed={"renderer": "none"},
+    )
     _write_radio_template(qemu_dir, "guest-radio", 2, [
-        {"id": "radio0", "profile": "template:guest@1", "role": "sta", "interface_index": 1},
+        {"id": "radio0", "profile": "template:guest@1", "interface_index": 1},
     ])
-    _write_radio_profile(qemu_dir / "guest-radio" / "wireless_profiles", "guest", roles={
-        "sta": {"inputs": [], "seed": {"renderer": "none"}},
-    }, framing={
-        "header_length": 16, "frequency": {"source": "channel", "offset": 14, "size": 2, "endian": "little"},
-        "check_beacon": False,
-    })
+    _write_radio_profile(
+        qemu_dir / "guest-radio" / "wireless_profiles", "guest",
+        inputs=[], seed={"renderer": "none"}, framing={
+            "header_length": 16, "frequency": {"source": "channel", "offset": 14, "size": 2, "endian": "little"},
+            "check_beacon": False,
+        },
+    )
     invalidate_template_cache()
 
 
@@ -154,8 +157,8 @@ def _lab_doc(*, lab_id: str = LAB_ID, revision: int = 1, include_wireless_key: b
         "meta": {"name": "Wireless Lab", "author": "Tester", "revision": revision, "last_node_id": 10},
         "viewport": {"x": 0.0, "y": 0.0, "zoom": 1.0},
         "nodes": {
-            "7": _node(7, "AP1", "configurable-ap", ethernet=1, left=100, top=100),
-            "8": _node(8, "STA1", "configurable-sta", ethernet=1, left=220, top=100),
+            "7": _node(7, "AP1", "configurable-channel", ethernet=1, left=100, top=100),
+            "8": _node(8, "STA1", "configurable-network", ethernet=1, left=220, top=100),
             "9": _node(9, "Dual Radio", "dual-radio", ethernet=4, left=300, top=100),
             "10": _node(10, "Station", "guest-radio", ethernet=2, left=420, top=100),
         },
@@ -394,15 +397,16 @@ def wasm_radio(env):
             "attachment": attachment,
             "receive": "guest",
             "codec": {"kind": "wasm", "module": "sample.wasm", "abi": 1, **properties},
-            "roles": {"ap": {"inputs": [], "seed": {"renderer": "none"}}},
+            "inputs": [],
+            "seed": {"renderer": "none"},
         }), encoding="utf-8")
     return qemu_dir
 
 
 @pytest.mark.asyncio
-async def test_two_port_wasm_serial_endpoint_is_public_without_module_data(client, env, wasm_radio):
+async def test_two_port_wasm_serial_endpoint_is_public_without_role_or_module_data(client, env, wasm_radio):
     _write_radio_template(wasm_radio, "sample", 0, [
-        {"id": "radio", "profile": "template:serial@1", "role": "ap"},
+        {"id": "radio", "profile": "template:serial@1"},
     ])
     lab = _lab_doc(wireless_domains=[{
         "id": "rf", "name": "RF", "members": [{"node_id": 7, "endpoint": "radio"}],
@@ -417,10 +421,11 @@ async def test_two_port_wasm_serial_endpoint_is_public_without_module_data(clien
     available, = payload["data"]["available"]["7"]
     member, = wireless.members(lab, 7)
     assert member["codec"]["ports"] == ["control", "frames"]
+    assert "role" not in member
     assert wireless.reserved_interfaces(lab, 7) == {}
     assert available == {
         "id": "radio", "profile": "template:serial@1", "profile_digest": member["profile_digest"],
-        "role": "ap", "transport": "wasm", "attachment": "virtio-serial", "receive": "guest",
+        "transport": "wasm", "attachment": "virtio-serial", "receive": "guest",
         "inputs": [], "seed_trigger": None, "required_inputs": [],
     }
     assert payload["data"]["wireless_domains"][0]["members"] == [{"node_id": 7, "endpoint": "radio"}]
@@ -435,7 +440,7 @@ async def test_wireless_module_validation_keeps_the_event_loop_responsive(
     from app.services.runtime import wifi_wasm
 
     _write_radio_template(wasm_radio, "sample", 0, [
-        {"id": "radio", "profile": "template:serial@1", "role": "ap"},
+        {"id": "radio", "profile": "template:serial@1"},
     ])
     domains = [{"id": "rf", "name": "RF", "members": [{"node_id": 7, "endpoint": "radio"}]}]
     lab = _lab_doc(wireless_domains=domains)
@@ -461,8 +466,8 @@ async def test_wireless_module_validation_keeps_the_event_loop_responsive(
 
 def test_wasm_serial_port_collisions_fail_across_joined_domains(wasm_radio):
     _write_radio_template(wasm_radio, "sample", 0, [
-        {"id": "radio", "profile": "template:serial@1", "role": "ap"},
-        {"id": "other", "profile": "template:other@1", "role": "ap"},
+        {"id": "radio", "profile": "template:serial@1"},
+        {"id": "other", "profile": "template:other@1"},
     ])
     lab = _lab_doc(wireless_domains=[
         {"id": name, "name": name, "members": [{"node_id": 7, "endpoint": endpoint}]}
@@ -484,9 +489,9 @@ def test_joined_radio_keeps_mac_ordinal_when_unjoined_module_is_absent(wasm_radi
     sidecar = root / "unjoined.wasm"
     sidecar.write_bytes((root / "sample.wasm").read_bytes())
     _write_radio_template(wasm_radio, "sample", 2, [
-        {"id": "hidden", "profile": "template:ethernet@1", "role": "ap", "interface_index": 1},
-        {"id": "unjoined", "profile": "template:ethernet@1", "role": "ap", "interface_index": 0},
-        {"id": "radio", "profile": profile, "role": "ap"},
+        {"id": "hidden", "profile": "template:ethernet@1", "interface_index": 1},
+        {"id": "unjoined", "profile": "template:ethernet@1", "interface_index": 0},
+        {"id": "radio", "profile": profile},
     ])
     lab = _lab_doc(wireless_domains=[{
         "id": "rf", "name": "RF", "members": [{"node_id": 7, "endpoint": "radio"}],
@@ -517,8 +522,8 @@ def test_hidden_missing_wasm_does_not_hide_visible_wireless_radios(wasm_radio):
     sidecar = root / "hidden.wasm"
     sidecar.write_bytes((root / "sample.wasm").read_bytes())
     _write_radio_template(wasm_radio, "sample", 2, [
-        {"id": "hidden", "profile": "template:ethernet@1", "role": "ap", "interface_index": 1},
-        {"id": "radio", "profile": "template:serial@1", "role": "ap"},
+        {"id": "hidden", "profile": "template:ethernet@1", "interface_index": 1},
+        {"id": "radio", "profile": "template:serial@1"},
     ])
     lab = _lab_doc(wireless_domains=[{
         "id": "rf", "name": "RF", "members": [{"node_id": 7, "endpoint": "hidden"}],
@@ -535,7 +540,7 @@ def test_hidden_missing_wasm_does_not_hide_visible_wireless_radios(wasm_radio):
 
 def test_domain_validation_keeps_processor_metadata_without_module_bytes(wasm_radio):
     _write_radio_template(wasm_radio, "sample", 0, [
-        {"id": "radio", "profile": "template:serial@1", "role": "ap"},
+        {"id": "radio", "profile": "template:serial@1"},
     ])
     domains = [{"id": "rf", "name": "RF", "members": [
         {"node_id": node_id, "endpoint": "radio"} for node_id in (7, 8)
@@ -562,7 +567,7 @@ def test_domain_validation_keeps_processor_metadata_without_module_bytes(wasm_ra
 ])
 def test_wasm_attachment_enforces_ethernet_interface_ownership(wasm_radio, profile, declaration):
     _write_radio_template(wasm_radio, "sample", 1, [
-        {"id": "radio", "profile": f"template:{profile}@1", "role": "ap", **declaration},
+        {"id": "radio", "profile": f"template:{profile}@1", **declaration},
     ])
     with pytest.raises(ValueError, match="interface_index"):
         wireless.endpoints(_node(7, "Sample", "sample"))
@@ -576,10 +581,20 @@ def test_available_endpoints_expose_when_seed_inputs_are_required(env):
     } == {"7": ("ssid", ["channel", "security"]), "8": ("ssid", ["security"]), "9": (None, [])}
 
 
-@pytest.mark.parametrize("fields", [{}, {"transport": "ethernet"}, {"transport": "vwifi-ath9k", "profile": "builtin:vwifi-ath9k@1"}])
-def test_wireless_declaration_requires_profile_without_transport_shorthand(env, fields):
-    _write_radio_template(env.templates_dir / "qemu", "invalid", 1, [{"id": "radio0", "role": "ap", **fields}])
-    with pytest.raises(TemplateError, match="transport" if "transport" in fields else "profile"):
+@pytest.mark.parametrize(
+    ("fields", "error"),
+    [
+        ({}, r"\.profile"),
+        ({"transport": "ethernet"}, r"unsupported field\(s\): transport"),
+        ({"transport": "vwifi-ath9k", "profile": "builtin:vwifi-ath9k@1"}, r"unsupported field\(s\): transport"),
+        ({"profile": "builtin:vwifi-ath9k@1", "role": "ap"}, r"unsupported field\(s\): role"),
+        ({"profile": "builtin:vwifi-ath9k@1", "inputs": ["ssid"]}, r"unsupported field\(s\): inputs"),
+        ({"profile": "builtin:vwifi-ath9k@1", "seed": {"renderer": "none"}}, r"unsupported field\(s\): seed"),
+    ],
+)
+def test_wireless_declaration_requires_profile_and_rejects_inline_overrides(env, fields, error):
+    _write_radio_template(env.templates_dir / "qemu", "invalid", 1, [{"id": "radio0", **fields}])
+    with pytest.raises(TemplateError, match=error):
         TemplateService().list_templates("qemu")
 
 
@@ -639,7 +654,7 @@ def test_clone_preserves_legacy_dormant_radio_values_without_credentials(env):
 @pytest.mark.parametrize(
     "stored_member",
     [{"node_id": "7", "endpoint": "radio0"}, {"node_id": True, "endpoint": "radio0"},
-     {"node_id": 8, "endpoint": "../radio"}, "7:radio0"],
+     {"node_id": 8, "endpoint": "../radio"}, {"node_id": 8, "endpoint": "radio0", "role": "sta"}, "7:radio0"],
 )
 def test_member_lookup_rejects_malformed_stored_memberships_before_skipping(env, stored_member):
     lab = _lab_doc(wireless_domains=[{"id": "radio", "name": "Radio", "members": [stored_member]}])
@@ -717,7 +732,7 @@ def test_validate_domains_rejects_wired_link_overlap(env):
 
 def _declare_dependency_profile(env, scope, *, raw=False):
     template_path = _write_radio_template(env.templates_dir / "qemu", "managed-radio", 4, [
-        {"id": "radio0", "profile": f"{scope}:config@1", "role": "ap", "interface_index": 0},
+        {"id": "radio0", "profile": f"{scope}:config@1", "interface_index": 0},
     ])
     root = (
         get_settings().IMAGES_DIR / "qemu" / "managed-radio-1"
@@ -725,9 +740,7 @@ def _declare_dependency_profile(env, scope, *, raw=False):
     ) / "wireless_profiles"
     filename = "radio.cfg" if raw else "radio.json"
     seed = {"renderer": "files", "trigger": "ssid", "files": {filename: "radio.in"}}
-    _write_radio_profile(root, "config", frequency=2412, roles={
-        "ap": {"inputs": ["ssid", "channel", "security", "psk"], "seed": seed},
-    })
+    _write_radio_profile(root, "config", frequency=2412, inputs=["ssid", "channel", "security", "psk"], seed=seed)
     resource = (
         "network=${ssid}\nchannel=${channel}\nkey=${psk}\n" if raw
         else '{"network":"${ssid}","channel":"${channel}","key":"${psk}"}'
@@ -808,7 +821,7 @@ def test_fixed_ethernet_endpoint_rejects_an_in_band_frequency_without_a_beacon_c
     ],
 )
 def test_template_service_rejects_invalid_wireless_interface_declarations(env, declaration, error):
-    _write_radio_template(env.templates_dir / "qemu", "invalid", 2, [{"id": "radio0", "role": "ap", **declaration}])
+    _write_radio_template(env.templates_dir / "qemu", "invalid", 2, [{"id": "radio0", **declaration}])
     with pytest.raises(TemplateError, match=error):
         TemplateService().list_templates("qemu")
 
@@ -1454,7 +1467,6 @@ def test_files_profile_ssid_requires_declared_dependencies_and_enforces_bounds(e
     """Integration: a files seed activates on SSID and enforces its dependencies and UTF-8 limit."""
     lab = _lab_doc()
 
-    # Radio-only (no SSID) succeeds for both AP and STA.
     validated = wireless.validate_domains(
         lab,
         [
@@ -1469,7 +1481,6 @@ def test_files_profile_ssid_requires_declared_dependencies_and_enforces_bounds(e
     )
     assert validated[0]["members"] == [{"node_id": 7, "endpoint": "radio0"}, {"node_id": 8, "endpoint": "radio0"}]
 
-    # AP with SSID missing channel or security is rejected.
     with pytest.raises(ValueError, match="channel"):
         wireless.validate_domains(
             lab,
@@ -1483,15 +1494,17 @@ def test_files_profile_ssid_requires_declared_dependencies_and_enforces_bounds(e
               "members": [{"node_id": 7, "endpoint": "radio0", "ssid": "Net", "channel": 6}]}],
         )
 
-    # STA with SSID missing security is rejected.
+    member = {"node_id": 8, "endpoint": "radio0", "ssid": "Net"}
+    domain = {"id": "floor1", "name": "Floor 1", "mode": "fixed", "meters_per_unit": 0.1, "members": [member]}
     with pytest.raises(ValueError, match="security"):
-        wireless.validate_domains(
-            lab,
-            [{"id": "floor1", "name": "Floor 1", "mode": "fixed", "meters_per_unit": 0.1,
-              "members": [{"node_id": 8, "endpoint": "radio0", "ssid": "Net"}]}],
-        )
+        wireless.validate_domains(lab, [domain])
 
-    # Multi-byte UTF-8 SSID > 32 bytes is rejected (11 CJK chars = 33 UTF-8 bytes).
+    member["security"] = "open"
+    assert wireless.validate_domains(lab, [domain])[0]["members"] == [
+        {"node_id": 8, "endpoint": "radio0", "ssid": "Net", "security": "open"},
+    ]
+
+    # 11 CJK characters take 33 UTF-8 bytes.
     with pytest.raises(ValueError, match="32 UTF-8 bytes"):
         wireless.validate_domains(
             lab,

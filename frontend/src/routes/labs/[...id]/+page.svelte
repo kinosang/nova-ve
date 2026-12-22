@@ -571,7 +571,7 @@
           ...(consistentWireless && wirelessData?.available ? { wirelessAvailable: wirelessData.available } : {}),
           ...(consistentWireless && wirelessData?.status ? { wirelessStatus: wirelessData.status } : {})
         },
-        canvasRef ? canvasRef.pendingLayoutIds() : undefined
+        canvasRef && $labState.meta?.id === meta.id ? canvasRef.pendingLayoutIds() : undefined
       );
       if (consoleWorkspace) {
         const priorActiveTabId = consoleWorkspace.activeTabId;
@@ -2009,11 +2009,16 @@
       />
       <div bind:this={canvasContainerEl} class="relative min-w-0 flex-1 overflow-hidden rounded-2xl border border-gray-800 bg-gray-900/70">
         <SvelteFlowProvider>
-          {#key labId}
+          {#key `${labId}:${$labState.meta?.id ?? ''}`}
           <TopologyCanvas
             bind:this={canvasRef}
             labId={labId}
             {zenMode}
+            wirelessReady={wirelessSnapshotSynced}
+            on:wireless-advanced={() => {
+              wirelessFocus = null;
+              wirelessOpen = true;
+            }}
             {consoleSelectorWindows}
             {consoleMinimizedWindows}
             on:console={(event) => openConsole(event.detail.node, event.detail.mode ?? 'primary')}

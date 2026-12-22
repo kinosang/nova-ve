@@ -45,7 +45,7 @@ export interface LayoutPayload {
 export class LayoutConflictError extends Error {
   readonly serverRevision: number | null;
 
-  constructor(message: string, serverRevision: number | null) {
+  constructor(message: string, serverRevision: number | null, readonly identityChanged = false) {
     super(message);
     this.name = 'LayoutConflictError';
     this.serverRevision = serverRevision;
@@ -53,6 +53,7 @@ export class LayoutConflictError extends Error {
 }
 
 export interface LayoutDebouncerOptions {
+  labIdentity?: string;
   /** Quiescence window before a PUT is issued. Defaults to 500ms. */
   delayMs?: number;
   /**
@@ -67,6 +68,7 @@ export interface LayoutDebouncerOptions {
       suppressToast?: boolean;
       /** #245: If-Match token; the default requester maps it to a header. */
       ifMatch?: string;
+      labIdentity?: string;
     }
   ) => Promise<unknown>;
   /** Optional error sink so callers can surface failures (e.g. toasts). */
@@ -113,13 +115,14 @@ interface PendingState {
 /** Exported for tests: the fetch-based requester with If-Match/412 mapping. */
 export async function defaultRequester(
   path: string,
-  init: { method: 'PUT'; body: LayoutPayload; suppressToast?: boolean; ifMatch?: string }
+  init: { method: 'PUT'; body: LayoutPayload; suppressToast?: boolean; ifMatch?: string; labIdentity?: string }
 ): Promise<unknown> {
   const url = path.startsWith('/api/') ? path : `/api${path.startsWith('/') ? path : `/${path}`}`;
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (init.ifMatch !== undefined) {
     headers['If-Match'] = init.ifMatch;
   }
+  if (init.labIdentity) headers['x-nova-lab-id'] = init.labIdentity;
   const response = await fetch(url, {
     method: init.method,
     headers,
@@ -129,8 +132,10 @@ export async function defaultRequester(
   if (!response.ok) {
     if (response.status === 412) {
       let serverRevision: number | null = null;
+      let identityChanged = false;
       try {
-        const body = (await response.json()) as { revision?: unknown };
+        const body = (await response.json()) as { revision?: unknown; reason?: string };
+        identityChanged = body.reason === 'lab_identity_changed';
         if (typeof body.revision === 'number') {
           serverRevision = body.revision;
         }
@@ -138,8 +143,10 @@ export async function defaultRequester(
         /* body already consumed or not JSON */
       }
       throw new LayoutConflictError(
-        `Lab changed elsewhere (stale revision); server is at ${serverRevision ?? 'unknown'}`,
-        serverRevision
+        identityChanged ? 'A different lab now occupies this path.' :
+          `Lab changed elsewhere (stale revision); server is at ${serverRevision ?? 'unknown'}`,
+        serverRevision,
+        identityChanged
       );
     }
     throw new Error(`PUT ${url} failed with status ${response.status}`);
@@ -205,6 +212,7 @@ export function createLayoutDebouncer(
 ): LayoutDebouncer {
   const delayMs = opts.delayMs ?? 500;
   const requester = opts.request ?? defaultRequester;
+  const labIdentity = opts.labIdentity;
 
   let state = emptyState();
   let timer: ReturnType<typeof setTimeout> | null = null;
@@ -276,14 +284,17 @@ export function createLayoutDebouncer(
           body: payload,
           suppressToast: true,
           ifMatch,
+          labIdentity,
         });
         inflightIds = { nodeIds: new Set(), networkIds: new Set() };
         opts.onApplied?.(result);
       } catch (error) {
-        // Keep the payload queued: pending() stays true and the next push
-        // or flush retries it. Dropping it here is what made a transient
-        // failure silently revert the canvas on the next reload.
-        requeue(payload);
+        if (error instanceof LayoutConflictError && error.identityChanged) {
+          clearTimer();
+          state = emptyState();
+        } else {
+          requeue(payload);
+        }
         inflightIds = { nodeIds: new Set(), networkIds: new Set() };
         if (opts.onError) {
           opts.onError(error);
@@ -333,6 +344,7 @@ export function createLayoutDebouncer(
       state = emptyState();
       const expected = opts.versionProvider?.();
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (labIdentity) headers['x-nova-lab-id'] = labIdentity;
       if (expected !== null && expected !== undefined) {
         headers['If-Match'] = String(expected);
       }
@@ -417,6 +429,7 @@ function normalizeWirelessSnapshot(
 ): WirelessSnapshot {
   return {
     wireless_domains: Array.isArray(data?.wireless_domains) ? data.wireless_domains : [],
+    ...(Array.isArray(data?.area_notices) ? { area_notices: data.area_notices } : {}),
     revision: typeof data?.revision === 'number' ? data.revision : fallbackRevision,
     available: data?.available && typeof data.available === 'object' ? data.available : {},
     status: data?.status && typeof data.status === 'object' ? data.status : {},

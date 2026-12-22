@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { expect, test, type Page } from '@playwright/test';
+import type { WirelessDomain } from '../../src/lib/types';
 
 // Mock all APIs, including lifecycle and link mutations: this spec never
 // reads or changes a real lab or its workloads.
@@ -11,7 +12,7 @@ const frontend = process.env.FRONTEND_URL ?? 'http://127.0.0.1:5173';
 
 test.use({ viewport: { width: 1440, height: 900 }, hasTouch: false });
 
-async function openLab(page: Page, view?: { viewport_authored: boolean; viewport: { x: number; y: number; zoom: number } }) {
+async function openLab(page: Page, view?: { viewport_authored: boolean; viewport: { x: number; y: number; zoom: number }; revision?: number }) {
   const node = (id: number, left: number, top: number, overrides: Record<string, unknown> = {}) => ({
     id, name: `Node ${id}`, type: 'qemu', template: 'linux', image: 'linux',
     status: 0, console: 'telnet', cpu: 1, ram: 256, ethernet: 2, delay: 0,
@@ -62,6 +63,82 @@ for (const authored of [true, false]) {
     }
   });
 }
+
+test('wireless areas keep world coordinates and reject stale edits without overwriting another session', async ({ page }) => {
+  const view = { viewport_authored: true, viewport: { x: 40, y: 30, zoom: 1.25 }, revision: 7 };
+  await openLab(page, view);
+  let domains: WirelessDomain[] = [];
+  const radio = {
+    id: 'radio0', profile: 'builtin:vwifi-ath9k@1', profile_digest: 'a'.repeat(64),
+    transport: 'vwifi-ath9k', attachment: 'vwifi-ath9k', receive: 'guest', inputs: [], required_inputs: [],
+  };
+  const writes: Array<{ match: string; identity: string; domains: WirelessDomain[] }> = [];
+  await page.route(`**${labApi}/wireless`, async route => {
+    const request = route.request();
+    if (request.method() === 'PUT') {
+      const headers = request.headers();
+      const body = request.postDataJSON().wireless_domains;
+      writes.push({ match: headers['if-match'], identity: headers['x-nova-lab-id'], domains: body });
+      if (writes.length === 2) {
+        domains = domains.map(d => ({ ...d, name: 'Remote change' }));
+        view.revision++;
+        return route.fulfill({ status: 412, json: { code: 412, revision: view.revision, message: 'Stale revision' } });
+      }
+      domains = body;
+      view.revision++;
+    }
+    return route.fulfill({ json: { code: 200, status: 'success', data: {
+      wireless_domains: domains, revision: view.revision, available: { '1': [radio] }, status: {},
+    } } });
+  });
+  await page.reload();
+  const node = page.locator('.svelte-flow__node[data-id="node1"]');
+  await expect(node).toBeVisible();
+  await page.getByRole('button', { name: 'Open add element menu' }).click();
+  await page.getByRole('button', { name: 'Wireless Area' }).click();
+  const surface = page.getByTestId('wireless-area-draw-surface');
+  await expect(surface).toBeVisible();
+  const box = (await surface.boundingBox())!;
+  await page.mouse.move(box.x + 440, box.y + 330);
+  await page.mouse.down();
+  await page.mouse.move(box.x + 115, box.y + 130, { steps: 6 });
+  await page.mouse.up();
+  await expect(page.getByTestId('wireless-area-preview')).toBeVisible();
+  await expect(page.getByRole('region', { name: 'Wireless area editor' })).toContainText('Node 1');
+  await page.getByLabel('Area name').fill('Workshop');
+  await page.getByRole('button', { name: 'Create area' }).click();
+  const title = page.getByRole('button', { name: 'Edit wireless area Workshop' });
+  await expect(title).toBeVisible();
+  expect(writes[0]).toMatchObject({
+    match: '7', identity: 'canvas-interactions',
+    domains: [{ name: 'Workshop', area: { left: 60, top: 80, width: 260, height: 160 } }],
+  });
+  await page.reload();
+  await expect(title).toBeVisible();
+  await node.getByTestId('node-icon-container').hover();
+  await title.click();
+  await page.getByLabel('Area name').fill('Conflicting edit');
+  await page.getByRole('button', { name: 'Save area' }).click();
+  await expect(page.getByText(/The lab changed\. Close the editor/)).toBeVisible();
+  await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Edit wireless area Remote change' })).toBeVisible();
+  expect(writes.map(w => w.match)).toEqual(['7', '8']);
+});
+
+test('a keyboard user can place and cancel a wireless area on a narrow canvas', async ({ page }) => {
+  await page.setViewportSize({ width: 430, height: 820 });
+  await openLab(page, { viewport_authored: true, viewport: { x: 0, y: 0, zoom: 0.5 }, revision: 4 });
+  await page.getByRole('button', { name: 'Open add element menu' }).click();
+  await page.getByRole('button', { name: 'Wireless Area' }).press('Enter');
+  await expect(page.getByTestId('wireless-area-draw-surface')).toBeFocused();
+  await page.keyboard.press('Enter');
+  const editor = page.getByRole('region', { name: 'Wireless area editor' });
+  await expect(editor).toBeInViewport({ ratio: 0.98 });
+  await expect(editor.getByRole('button', { name: 'Create area' })).toBeInViewport();
+  await editor.getByLabel('Area name').press('Escape');
+  await expect(editor).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Open add element menu' })).toBeFocused();
+});
 
 test('ports reveal on hover and while a connection is being dragged', async ({ page }) => {
   await openLab(page);

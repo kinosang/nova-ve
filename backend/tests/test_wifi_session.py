@@ -39,7 +39,7 @@ class _SessionRig:
         path.chmod(0o600)
         self.endpoint = {
             "key": "1:radio", "transport": "wasm", "attachment": "virtio-serial",
-            "directory": str(directory), "endpoint": "radio", "role": "ap", "receive": "guest",
+            "directory": str(directory), "endpoint": "radio", "receive": "guest",
             "mac": "02:aa:00:00:00:01",
             "codec": {"kind": "wasm", "abi": 1, "module": "radio.wasm", "ports": ports, "sha256": digest},
         }
@@ -137,7 +137,7 @@ async def test_two_serial_ports_activate_together_and_route_raw_bytes() -> None:
         writer0.write(b"\x00\xff")
         port1 = await rig.listen(1)
         reader1, writer1 = await port1.get()
-        config = b'{"role":"ap","mac":"02:aa:00:00:00:01","frequency":null}'
+        config = b'{"mac":"02:aa:00:00:00:01","frequency":null}'
         assert await reader1.readexactly(len(config) + 2) == config + b"\x00\xff"
         assert rig.stats["transport"] is True
         writer1.write(b"second")

@@ -835,7 +835,7 @@ interface_naming:
   explicit: [wired0]
 extras:
   wireless_endpoints:
-    - {id: radio0, profile: 'builtin:vwifi-ath9k@1', role: ap}
+    - {id: radio0, profile: 'builtin:vwifi-ath9k@1'}
 """)
     _write_text(settings.IMAGES_DIR / "qemu" / "native-radio-1" / "virtioa.qcow2", "image")
     response = await labs.create_node_from_template(
@@ -859,20 +859,21 @@ def test_wireless_version_rules_select_first_match(patched_template_settings):
         """type: qemu
 extras:
   wireless_endpoints:
-    - {id: fallback, profile: 'builtin:vwifi-ath9k@1', role: sta}
+    - {id: fallback-radio, profile: 'builtin:vwifi-ath9k@1'}
 wireless_endpoint_versions:
   - image_aliases: ["unit-1-*"]
     wireless_endpoints:
-      - {id: first, profile: 'builtin:vwifi-ath9k@1', role: ap}
+      - {id: gen1-radio, profile: 'builtin:vwifi-ath9k@1'}
   - image_aliases: ["unit-*"]
     wireless_endpoints:
-      - {id: broad, profile: 'builtin:vwifi-ath9k@1', role: sta}
+      - {id: generic-radio, profile: 'builtin:vwifi-ath9k@1'}
 """,
     )
     base = {"type": "qemu", "template": "unit", "ethernet": 1}
-    for image, expected in [("unit-1-3", ("first", "ap")), ("unit-2-1", ("broad", "sta")), (None, ("fallback", "sta"))]:
-        ep, = wireless.endpoints({**base, "image": image})
-        assert (ep["id"], ep["role"]) == expected
+    for image, expected in [
+        ("unit-1-3", "gen1-radio"), ("unit-2-1", "generic-radio"), (None, "fallback-radio"),
+    ]:
+        assert [ep["id"] for ep in wireless.endpoints({**base, "image": image})] == [expected]
 
 
 def test_native_radio_does_not_reserve_wired_ports(patched_template_settings):
@@ -882,7 +883,7 @@ def test_native_radio_does_not_reserve_wired_ports(patched_template_settings):
 ethernet: 4
 extras:
   wireless_endpoints:
-    - {id: radio0, profile: 'builtin:vwifi-ath9k@1', role: ap}
+    - {id: radio0, profile: 'builtin:vwifi-ath9k@1'}
 """)
     lab = {"nodes": {"1": {"type": "qemu", "template": "native-radio", "ethernet": 4}},
            "wireless_domains": [{"id": "net", "name": "Net", "members": [{"node_id": 1, "endpoint": "radio0"}]}]}
@@ -905,8 +906,8 @@ image_aliases: ["radio-*"]
 ethernet: 3
 extras:
   wireless_endpoints:
-    - {{id: local, profile: '{template_ref}', role: ap, interface_index: 1}}
-    - {{id: image, profile: '{image_ref}', role: ap, interface_index: 2}}
+    - {{id: local, profile: '{template_ref}', interface_index: 1}}
+    - {{id: image, profile: '{image_ref}', interface_index: 2}}
 """,
     )
     return (
@@ -929,7 +930,8 @@ def _ethernet_profile(*, ethertype=0x88B5, seed=None):
             "frequency": {"source": "mhz", "offset": 14, "size": 2, "endian": "big"},
             "check_beacon": False,
         },
-        "roles": {"ap": {"inputs": ["ssid"] if seed else [], "seed": seed or {"renderer": "none"}}},
+        "inputs": ["ssid"] if seed else [],
+        "seed": seed or {"renderer": "none"},
     }
 
 
@@ -964,7 +966,8 @@ def _wasm_ethernet_profile():
         "transport": "wasm",
         "receive": "guest",
         "codec": {"kind": "wasm", "abi": 1, "module": "radio.wasm"},
-        "roles": {"ap": {"inputs": [], "seed": {"renderer": "none"}}},
+        "inputs": [],
+        "seed": {"renderer": "none"},
     }
 
 
@@ -1001,25 +1004,69 @@ def test_wasm_replacement_changes_only_the_selected_profile_and_boot_intent(
     ) == wireless_start.intent(after, "host")
 
 
-def test_wireless_resource_names_include_all_validated_roles_not_unrelated_files(tmp_path, wasm_module):
+def test_wireless_resource_names_include_only_referenced_files(tmp_path, wasm_module):
     from app.services import wireless_profiles
 
     profile = _wasm_ethernet_profile()
-    profile["roles"]["sta"] = {
-        "inputs": ["ssid", "channel"],
-        "seed": {"renderer": "files", "trigger": "ssid", "files": {"network.json": "station.in"}},
-    }
+    profile["inputs"] = ["channel", "ssid"]
+    profile["seed"] = {"renderer": "files", "trigger": "ssid", "files": {"network.json": "network.in"}}
     _write_text(tmp_path / "wireless_profiles" / "sample@1.json", json.dumps(profile))
-    _write_text(tmp_path / "wireless_profiles" / "station.in", r'{"channel":"\u0024{channel}"}')
+    _write_text(tmp_path / "wireless_profiles" / "network.in", r'{"channel":"\u0024{channel}"}')
     _write_text(tmp_path / "wireless_profiles" / "unused.in", "unreferenced")
     (tmp_path / "wireless_profiles" / "radio.wasm").write_bytes(wasm_module())
     directory = (tmp_path, ("wireless_profiles",))
     resources = {"earlier@1.json"}
 
-    rule = wireless_profiles.resolve("template:sample@1", "ap", directory, resources=resources)
-    assert rule["seed"] == {"renderer": "none"}
-    assert resources == {"earlier@1.json", "sample@1.json", "station.in", "radio.wasm"}
-    assert wireless_profiles.resolve("template:sample@1", "sta", directory)["seed"]["required_inputs"] == ["channel"]
+    rule = wireless_profiles.resolve("template:sample@1", directory, resources=resources)
+    assert rule["inputs"] == ["ssid", "channel"]
+    assert rule["seed"]["required_inputs"] == ["channel"]
+    assert resources == {"earlier@1.json", "sample@1.json", "network.in", "radio.wasm"}
+
+
+@pytest.mark.parametrize(("key", "error"), [("inputs", r"inputs"), ("seed", r"\.seed")])
+def test_wireless_profile_requires_both_flat_seed_fields(tmp_path, key, error):
+    from app.services import wireless_profiles
+
+    profile = _ethernet_profile()
+    del profile[key]
+    _write_text(tmp_path / "sample@1.json", json.dumps(profile))
+
+    with pytest.raises(ValueError, match=error):
+        wireless_profiles.resolve("template:sample@1", (tmp_path, ()))
+
+
+@pytest.mark.parametrize("inputs", [None, "ssid", [None], ["unknown"], ["ssid", "ssid"], ["psk"]])
+def test_wireless_profile_rejects_invalid_flat_inputs(tmp_path, inputs):
+    from app.services import wireless_profiles
+
+    profile = _ethernet_profile()
+    profile["inputs"] = inputs
+    _write_text(tmp_path / "sample@1.json", json.dumps(profile))
+
+    with pytest.raises(ValueError, match="invalid inputs"):
+        wireless_profiles.resolve("template:sample@1", (tmp_path, ()))
+
+
+def test_wireless_profile_digest_tracks_declared_inputs(tmp_path):
+    from app.services import wireless_profiles
+
+    profile = _ethernet_profile(seed={
+        "renderer": "files", "trigger": "ssid", "files": {"radio.json": "radio.in"},
+    })
+    path = tmp_path / "sample@1.json"
+    _write_text(tmp_path / "radio.in", '{"ssid":"${ssid}"}')
+    _write_text(path, json.dumps(profile))
+    directory = tmp_path, ()
+    without_channel = wireless_profiles.resolve("template:sample@1", directory)
+    profile["inputs"] = ["channel", "ssid"]
+    _write_text(path, json.dumps(profile))
+    with_channel = wireless_profiles.resolve("template:sample@1", directory)
+    profile["inputs"].reverse()
+    _write_text(path, json.dumps(profile))
+    reordered = wireless_profiles.resolve("template:sample@1", directory)
+
+    assert with_channel["profile_digest"] != without_channel["profile_digest"]
+    assert reordered["profile_digest"] == with_channel["profile_digest"]
 
 
 @pytest.mark.parametrize(
@@ -1051,7 +1098,7 @@ def test_wasm_profiles_reject_invalid_codec_declarations(tmp_path, wasm_module, 
     resources = {"prior@1.json"}
     with pytest.raises(ValueError, match=error):
         wireless_profiles.resolve(
-            "template:sample@1", "ap", (tmp_path, ("wireless_profiles",)), resources=resources,
+            "template:sample@1", (tmp_path, ("wireless_profiles",)), resources=resources,
         )
     assert resources == {"prior@1.json"}
 
@@ -1071,7 +1118,7 @@ def test_wasm_profiles_reject_bad_module_content(tmp_path, data, error):
     _write_text(tmp_path / "wireless_profiles" / "sample@1.json", json.dumps(_wasm_ethernet_profile()))
     (tmp_path / "wireless_profiles" / "radio.wasm").write_bytes(data)
     with pytest.raises(ValueError, match=error) as raised:
-        wireless_profiles.resolve("template:sample@1", "ap", (tmp_path, ("wireless_profiles",)))
+        wireless_profiles.resolve("template:sample@1", (tmp_path, ("wireless_profiles",)))
     assert str(tmp_path) not in str(raised.value)
 
 
@@ -1087,7 +1134,7 @@ def test_wasm_transport_cannot_be_used_with_incompatible_attachments(tmp_path, a
     _write_text(tmp_path / "wireless_profiles" / "sample@1.json", json.dumps(profile))
 
     with pytest.raises(ValueError, match="transport is incompatible"):
-        wireless_profiles.resolve("template:sample@1", "ap", (tmp_path, ("wireless_profiles",)))
+        wireless_profiles.resolve("template:sample@1", (tmp_path, ("wireless_profiles",)))
 
 
 def test_wasm_profiles_reject_directories_outside_the_managed_root(tmp_path, wasm_module):
@@ -1100,7 +1147,7 @@ def test_wasm_profiles_reject_directories_outside_the_managed_root(tmp_path, was
     (outside / "radio.wasm").write_bytes(wasm_module())
 
     with pytest.raises(ValueError, match="declaration"):
-        wireless_profiles.resolve("template:sample@1", "ap", (managed, ("..", outside.name)))
+        wireless_profiles.resolve("template:sample@1", (managed, ("..", outside.name)))
 
 
 def test_wasm_profiles_reject_even_a_valid_linked_module(tmp_path, wasm_module):
@@ -1116,7 +1163,7 @@ def test_wasm_profiles_reject_even_a_valid_linked_module(tmp_path, wasm_module):
         pytest.skip(f"test filesystem cannot create symlinks: {exc}")
 
     with pytest.raises(ValueError, match="module"):
-        wireless_profiles.resolve("template:sample@1", "ap", (tmp_path, ("wireless_profiles",)))
+        wireless_profiles.resolve("template:sample@1", (tmp_path, ("wireless_profiles",)))
 
 
 def test_wireless_profile_sources_isolate_same_id_and_digest_includes_seed_resources(patched_template_settings):
@@ -1141,7 +1188,7 @@ def test_wireless_profile_sources_isolate_same_id_and_digest_includes_seed_resou
     assert public_local["inputs"] == ["ssid"]
     assert public_local["seed_trigger"] == "ssid"
     assert public_local["required_inputs"] == []
-    assert not {"codec", "seed", "files"} & public_local.keys()
+    assert not {"codec", "seed", "files", "role"} & public_local.keys()
     assert "radio.in" not in repr(public_local)
 
     _write_text(template_dir / "same@1.json", json.dumps(profile, indent=2, sort_keys=True))
@@ -1166,7 +1213,7 @@ def test_user_template_discovery_leaves_wireless_seed_resources_opaque(patched_t
 ethernet: 1
 extras:
   wireless_endpoints:
-    - {id: radio0, profile: 'template:seed@1', role: ap, interface_index: 0}
+    - {id: radio0, profile: 'template:seed@1', interface_index: 0}
 """)
     source = root / "qemu" / "router" / "wireless_profiles"
     seed = {"renderer": "files", "trigger": "ssid", "files": {"flag.json": "flag.json", "ap.json": "ap.yml"}}
@@ -1187,7 +1234,7 @@ def test_files_profile_lists_required_inputs_without_showing_seed_content(patche
 
     template_dir, image_dir = _wireless_sources(patched_template_settings)
     profile = _ethernet_profile(seed={"renderer": "files", "trigger": "ssid", "files": {"ap.cfg": "ap.in"}})
-    profile["roles"]["ap"]["inputs"] = ["ssid", "psk", "security", "channel"]
+    profile["inputs"] = ["ssid", "psk", "security", "channel"]
     _write_text(template_dir / "same@1.json", json.dumps(profile))
     _write_text(template_dir / "ap.in", "wifi=${ssid}\nchannel=${channel}\nsecret=${psk}\n")
     _write_text(image_dir / "same@1.json", json.dumps(_ethernet_profile()))
@@ -1220,7 +1267,8 @@ def test_template_and_image_declarations_drive_the_same_bounded_codec(patched_te
     ("target", "value", "error"),
     [
         ("profile", "template:same@1", "unsupported field"),
-        ("roles", {"sta": {"inputs": [], "seed": {"renderer": "none"}}}, "role"),
+        ("role", "ap", r"unsupported field\(s\): role\."),
+        ("roles", {"sta": {"inputs": [], "seed": {"renderer": "none"}}}, r"unsupported field\(s\): roles\."),
         ("codec.frequency.offset", 15, "offset"),
         ("codec.frequency.offset", 12, "offset"),
         ("codec.frequency.size", 1, "size"),
@@ -1228,9 +1276,9 @@ def test_template_and_image_declarations_drive_the_same_bounded_codec(patched_te
         ("codec.header_length", 8192, "header_length"),
         ("codec.header_hex", "00", "header_hex"),
         ("default_frequency", 1, "frequency"),
-        ("roles.ap.seed", {"renderer": "files", "trigger": "ssid", "files": {"../radio.cfg": "radio.in"}}, "filename"),
-        ("roles.ap.seed", {"renderer": "files", "trigger": "ssid", "files": {"radio.cfg": "../radio.in"}}, "resource"),
-        ("roles.ap.seed", {"renderer": "files", "trigger": "ssid",
+        ("seed", {"renderer": "files", "trigger": "ssid", "files": {"../radio.cfg": "radio.in"}}, "filename"),
+        ("seed", {"renderer": "files", "trigger": "ssid", "files": {"radio.cfg": "../radio.in"}}, "resource"),
+        ("seed", {"renderer": "files", "trigger": "ssid",
                            "files": {"radio.cfg": "radio.in", "RADIO.CFG": "radio.in"}}, "filename"),
     ],
 )
@@ -1239,8 +1287,8 @@ def test_wireless_profile_rejects_unbounded_or_executable_declarations(patched_t
 
     template_dir, image_dir = _wireless_sources(patched_template_settings)
     profile = _ethernet_profile()
-    if target == "roles.ap.seed":
-        profile["roles"]["ap"]["inputs"] = ["ssid"]
+    if target == "seed":
+        profile["inputs"] = ["ssid"]
     fields = target.split(".")
     obj = profile
     for field in fields[:-1]:
@@ -1359,7 +1407,7 @@ def test_json_seed_discovers_escaped_placeholders_as_dependencies(patched_templa
 
     template_dir, image_dir = _wireless_sources(patched_template_settings)
     profile = _ethernet_profile(seed={"renderer": "files", "trigger": "ssid", "files": {"radio.json": "radio.in"}})
-    profile["roles"]["ap"]["inputs"].append("channel")
+    profile["inputs"].append("channel")
     _write_text(template_dir / "same@1.json", json.dumps(profile))
     _write_text(template_dir / "radio.in", r'{"channel":"\u0024{channel}"}')
     _write_text(image_dir / "same@1.json", json.dumps(_ethernet_profile()))
@@ -1420,6 +1468,17 @@ def test_wireless_image_profiles_cannot_select_unmanaged_or_unrelated_images(
         wireless.members(_wireless_profile_lab(image), 1)
 
 
+def test_template_service_rejects_wireless_endpoint_role(patched_template_settings):
+    _write_text(patched_template_settings.TEMPLATES_DIR / "qemu" / "role.yml", """type: qemu
+extras:
+  wireless_endpoints:
+    - {id: radio0, profile: 'builtin:vwifi-ath9k@1', role: ap}
+""")
+
+    with pytest.raises(TemplateError, match=r"unsupported field\(s\): role\."):
+        TemplateService().list_templates("qemu")
+
+
 def test_template_service_rejects_invalid_wireless_endpoint_versions(monkeypatch, template_settings):
     """Unit: malformed wireless_endpoint_versions rules fail validation at template load."""
     from app.services.template_service import invalidate_template_cache
@@ -1435,7 +1494,6 @@ wireless_endpoint_versions:
     wireless_endpoints:
       - id: radio0
         profile: 'builtin:vwifi-ath9k@1'
-        role: ap
 """,
     )
     invalidate_template_cache()
@@ -1460,7 +1518,6 @@ extras:
   wireless_endpoints:
     - id: radio0
       profile: 'template:radio@1'
-      role: ap
       interface_index: 1
 """,
     )
@@ -1492,7 +1549,6 @@ nodes:
       wireless_endpoints:
         - id: radio0
           profile: 'template:radio@1'
-          role: sta
           interface_index: 1
 links: []
 """,

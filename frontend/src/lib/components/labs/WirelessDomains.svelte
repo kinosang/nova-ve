@@ -197,7 +197,7 @@
           value: key,
           nodeId,
           endpoint: ep,
-          label: `${nodeName} · ${ep.id} (${ep.role}, ${ep.transport}${nicPart}${freqPart})`,
+          label: `${nodeName} · ${ep.id} (${ep.transport}${nicPart}${freqPart})`,
         });
       }
     }
@@ -707,9 +707,14 @@
       }
       return {
         ...domain,
-        members: domain.members.map((member) =>
-          member.node_id === nodeId && member.endpoint === endpoint ? built : member
-        ),
+        members: domain.members.map((member) => {
+          if (member.node_id !== nodeId || member.endpoint !== endpoint) return member;
+          return member.auto &&
+            built.ssid === member.ssid && built.channel === member.channel &&
+            built.security === member.security && !built.psk && !built.clear_psk
+            ? { ...built, auto: true }
+            : built;
+        }),
       };
     });
 
@@ -1577,7 +1582,7 @@
                       </div>
                       <div class="mt-0.5 text-[11px] text-gray-400">
                         {#if ep}
-                          {ep.role} · {ep.transport}
+                          {ep.transport}
                           {#if typeof ep.interface_index === 'number'}
                             · NIC {ep.interface_index}
                           {/if}

@@ -58,6 +58,8 @@
   import NetworkNode from '$lib/components/canvas/NetworkNode.svelte';
   import LinkEdge from '$lib/components/canvas/LinkEdge.svelte';
   import AnnotationLayer from '$lib/components/canvas/AnnotationLayer.svelte';
+  import WirelessAreaLayer from '$lib/components/canvas/WirelessAreaLayer.svelte';
+  import WirelessAreaEditor from '$lib/components/canvas/WirelessAreaEditor.svelte';
   import LinkPreview from '$lib/components/canvas/LinkPreview.svelte';
   import LinkConfirmModal from '$lib/components/canvas/LinkConfirmModal.svelte';
   import DeleteConfirmDialog from '$lib/components/DeleteConfirmDialog.svelte';
@@ -84,6 +86,8 @@
   import {
     createLayoutDebouncer,
     LayoutConflictError,
+    putWireless,
+    WirelessApiError,
     type LayoutDebouncer,
   } from '$lib/services/labApi';
   import {
@@ -128,11 +132,16 @@
     NodeData,
     PortPosition,
     TemplateCapabilities,
-    TopologyLink
+    TopologyLink,
+    WirelessArea,
+    WirelessAreaNotice,
+    WirelessDomain,
+    WirelessEndpointStatus
   } from '$lib/types';
 
   export let labId: string;
   export let zenMode = false;
+  export let wirelessReady = true;
   // Snapshot once per canvas mount; background lab refreshes must preserve local pan/zoom.
   const openingMeta = get(labState).meta;
   const initialViewport = openingMeta?.viewport_authored ? openingMeta.viewport ?? undefined : undefined;
@@ -208,6 +217,7 @@
     'link-change': LinkChangeEvent;
     'snapshot-needed': void;
     'open-wireless': { nodeId: number; endpoint?: string };
+    'wireless-advanced': void;
     'lock-change': { locked: boolean };
   }>();
 
@@ -243,21 +253,34 @@
 
   const layoutDebouncer: LayoutDebouncer = createLayoutDebouncer(labId, {
     delayMs: 500,
+    labIdentity: openingMeta?.id,
     // #245: guard writes with the store's revision; the response carries the
     // post-write revision so the next write is checked against fresh state.
     versionProvider: () => layoutRevision,
     onApplied: (result) => {
       const payload = result as {
         revision?: unknown;
-        data?: { wireless_status?: Record<string, import('$lib/types').WirelessEndpointStatus> };
+        data?: {
+          wireless_status?: Record<string, WirelessEndpointStatus>;
+          wireless_domains?: WirelessDomain[];
+          area_notices?: WirelessAreaNotice[];
+        };
       } | null;
       const revision = payload?.revision;
       if (typeof revision === 'number') layoutRevision = Math.max(layoutRevision ?? revision, revision);
       if (!canvasDestroyed && $labState.labId === labId) {
-        adoptRevision(result);
+        const current = adoptRevision(result);
         const pendingIds = Array.from(layoutDebouncer.pendingPositionIds().nodeIds);
         labState.setLayoutPending(pendingIds, null);
-        if (payload?.data?.wireless_status) {
+        if (!current) return;
+        showAreaNotices(payload?.data?.area_notices);
+        if (payload?.data?.wireless_domains) {
+          labState.setWirelessSnapshot({
+            wireless_domains: payload.data.wireless_domains,
+            status: payload.data.wireless_status,
+            revision: typeof revision === 'number' ? revision : undefined,
+          });
+        } else if (payload?.data?.wireless_status) {
           labState.setWirelessStatus(
             payload.data.wireless_status,
             typeof revision === 'number' ? revision : undefined
@@ -397,6 +420,30 @@
   let addMenuStep: 'closed' | 'kind' | 'item' = 'closed';
   let addMenuKind: 'network' | null = null;
   let canvasLocked = false;
+  let drawingArea = false;
+  let areaSaving = false;
+  let movingArea = false;
+  let areaError = '';
+  type AreaDraft = {
+    area: WirelessArea;
+    domainId: string | null;
+    revision: number;
+    identity: string;
+  };
+  let areaDraft: AreaDraft | null = null;
+  let areaPreview: WirelessArea | null = null;
+  let addButton: HTMLButtonElement;
+  $: areaDomains = areaDraft?.domainId
+    ? $labState.wirelessDomains.filter(d => d.id !== areaDraft?.domainId)
+    : $labState.wirelessDomains;
+  $: areaLocked = canvasLocked || zenMode || $labState.meta?.lock === true;
+  $: areaReadOnly = areaLocked || !wirelessReady;
+  $: if (areaLocked) {
+    drawingArea = false;
+    areaDraft = null;
+  }
+  $: areaBusy = drawingArea || areaSaving || areaDraft !== null;
+  $: flowLocked = canvasLocked || areaBusy;
   let nodeCatalog: NodeCatalog | null = null;
   let nodeCatalogUnavailable = false;
   let catalogLoader: NodeCatalogLoader | null = null;
@@ -1391,6 +1438,102 @@
   function closeAddMenu() {
     addMenuStep = 'closed';
     addMenuKind = null;
+  }
+
+  function showAreaNotices(notices?: WirelessAreaNotice[]) {
+    if (!notices?.length) return;
+    const details = notices.slice(0, 3).map(({ node_id, reason }) =>
+      `${$labState.nodes[String(node_id)]?.name ?? `Node ${node_id}`}: ${reason}`
+    );
+    if (notices.length > 3) details.push(`and ${notices.length - 3} more`);
+    toastStore.push(`${details.join(' ')} Open the area title to review radio assignments.`, 'info', 8000);
+  }
+
+  function startDrawingArea() {
+    if (areaReadOnly || areaBusy) return;
+    closeMenu();
+    closeAddMenu();
+    selectedEdgeId = null;
+    drawingArea = true;
+  }
+
+  async function cancelArea() {
+    if (areaSaving) return;
+    const domainId = areaDraft?.domainId;
+    drawingArea = false;
+    areaDraft = null;
+    await tick();
+    if (!domainId) addButton?.focus();
+  }
+
+  function openAdvancedWireless(id: string) {
+    areaDraft = null;
+    labState.setSelectedWirelessDomainId(id);
+    dispatch('wireless-advanced');
+  }
+
+  async function editArea(domainId: string | null, rectangle?: WirelessArea, move = false) {
+    drawingArea = false;
+    if (areaReadOnly || areaSaving || areaDraft) return;
+    areaSaving = true;
+    areaError = '';
+    await layoutDebouncer.flush();
+    areaSaving = false;
+    if (canvasDestroyed || $labState.labId !== labId || areaReadOnly || layoutDebouncer.pending()) return;
+    const identity = $labState.meta?.id;
+    const revision = $labState.revision;
+    const domain = $labState.wirelessDomains.find(d => d.id === domainId);
+    const area = rectangle ?? domain?.area;
+    if (!area || !identity || revision === null || (domainId && !domain?.area)) {
+      dispatch('snapshot-needed');
+      toastStore.push('The lab changed. Reopen the area after it reloads.');
+      return;
+    }
+    areaPreview = area;
+    areaDraft = { area, domainId, revision, identity };
+    if (move && domainId) {
+      movingArea = true;
+      await saveArea($labState.wirelessDomains.map(d => d.id === domainId ? { ...d, area } : d), domainId);
+      movingArea = false;
+    }
+  }
+
+  async function saveArea(domains: WirelessDomain[], selectedId: string) {
+    const draft = areaDraft;
+    if (!draft || areaSaving) return;
+    const current = () => !canvasDestroyed && $labState.labId === labId && $labState.meta?.id === draft.identity;
+    const conflict = 'The lab changed. Close the editor and reopen the area to use the latest state.';
+    if (areaReadOnly || !current() || draft.revision !== $labState.revision || layoutDebouncer.pending()) {
+      areaError = conflict;
+      return;
+    }
+    areaSaving = true;
+    areaError = '';
+    try {
+      const snapshot = await putWireless(labId, domains, {
+        ifMatch: draft.revision,
+        labIdentity: draft.identity,
+      });
+      if (!current()) return;
+      if (!adoptRevision(snapshot)) {
+        areaError = conflict;
+        return;
+      }
+      labState.setWirelessSnapshot(snapshot, { markSyncTarget: true });
+      labState.setSelectedWirelessDomainId(selectedId);
+      areaDraft = null;
+      showAreaNotices(snapshot.area_notices);
+    } catch (error) {
+      if (!current()) return;
+      if (error instanceof WirelessApiError && error.statusCode === 412) {
+        areaError = conflict;
+        dispatch('snapshot-needed');
+      } else {
+        areaError = error instanceof Error ? error.message : 'Could not save the wireless area.';
+      }
+    } finally {
+      areaSaving = false;
+    }
   }
 
   function toggleAddMenu() {
@@ -2700,6 +2843,11 @@
 
   function handleWindowKeyDown(event: KeyboardEvent) {
     if (zenMode || event.key !== 'Escape') return;
+    if (areaDraft) {
+      void cancelArea();
+      return;
+    }
+    if (drawingArea) return;
     const snap = getDragLinkSnapshot();
     if (snap.state !== 'idle') {
       dragLinkStore.cancel();
@@ -2932,7 +3080,12 @@
         window.removeEventListener('keydown', handleWindowKeyDown);
         window.removeEventListener('beforeunload', handleBeforeUnloadFlush);
       }
-      void layoutDebouncer.flush();
+      const activeLab = get(labState);
+      if (activeLab.labId === labId && activeLab.meta?.id !== openingMeta?.id) {
+        layoutDebouncer.cancel();
+      } else {
+        void layoutDebouncer.flush();
+      }
       if (reconUnsub) {
         reconUnsub();
         reconUnsub = null;
@@ -3117,21 +3270,21 @@
     {edgeTypes}
     {initialViewport}
     fitView={!initialViewport}
-    nodesConnectable={!canvasLocked && !zenMode}
-    nodesDraggable={!canvasLocked}
-    elementsSelectable={!canvasLocked}
+    nodesConnectable={!flowLocked && !zenMode}
+    nodesDraggable={!flowLocked}
+    elementsSelectable={!flowLocked}
     colorMode="dark"
     minZoom={0.1}
     maxZoom={2}
-    panOnDrag={!canvasLocked}
-    panOnScroll={!canvasLocked}
-    panActivationKey={canvasLocked ? null : undefined}
-    zoomOnScroll={!canvasLocked}
-    zoomOnPinch={!canvasLocked}
-    zoomOnDoubleClick={!canvasLocked}
-    zoomActivationKey={canvasLocked ? null : undefined}
-    selectionOnDrag={!canvasLocked}
-    deleteKey={canvasLocked || zenMode ? null : 'Backspace'}
+    panOnDrag={!flowLocked}
+    panOnScroll={!flowLocked}
+    panActivationKey={flowLocked ? null : undefined}
+    zoomOnScroll={!flowLocked}
+    zoomOnPinch={!flowLocked}
+    zoomOnDoubleClick={!flowLocked}
+    zoomActivationKey={flowLocked ? null : undefined}
+    selectionOnDrag={!flowLocked}
+    deleteKey={flowLocked || zenMode ? null : 'Backspace'}
     onbeforedelete={handleBeforeDelete}
     autoPanOnConnect={!canvasLocked}
     autoPanOnNodeDrag={!canvasLocked}
@@ -3190,6 +3343,18 @@
   >
     <Background patternColor="var(--canvas-grid)" gap={20} />
     <AnnotationLayer notes={$labState.meta?.annotations ?? []} />
+    {#if drawingArea || areaDraft || areaDomains?.some(d => d.area)}
+      <WirelessAreaLayer
+        domains={areaDomains}
+        preview={areaDraft ? areaPreview : null}
+        drawing={drawingArea}
+        readOnly={areaReadOnly || areaSaving || !!areaDraft}
+        onDraw={(area) => editArea(null, area)}
+        onEdit={(id) => editArea(id)}
+        onChange={(id, area) => editArea(id, area, true)}
+        onCancel={cancelArea}
+      />
+    {/if}
     <!-- #273: the minimap starts collapsed to a small floating box (same
          style as the top-right legend). Expanding swaps the minimap INTO
          that corner spot — the box is replaced by the minimap itself,
@@ -3567,6 +3732,20 @@
                     Choose a network container type
                   </div>
                 </button>
+                {#if !zenMode}
+                  <button
+                    type="button"
+                    aria-label="Wireless Area"
+                    class="block w-full rounded-xl border border-gray-800 bg-gray-950/80 px-3 py-2.5 text-left transition hover:border-blue-500/40 hover:bg-gray-900 disabled:cursor-not-allowed disabled:opacity-50"
+                    disabled={areaReadOnly || areaBusy}
+                    on:click={startDrawingArea}
+                  >
+                    <div class="text-[11px] font-medium text-gray-100">Wireless Area</div>
+                    <div class="mt-1 text-[10px] text-gray-400">
+                      {wirelessReady ? 'Draw a box to group wireless radios' : 'Wireless state unavailable'}
+                    </div>
+                  </button>
+                {/if}
               {:else}
                 {#if networkPaletteItems.length === 0}
                   <div class="rounded-xl border border-gray-800 bg-gray-950/80 px-3 py-2 text-[11px] text-gray-500">
@@ -3592,6 +3771,8 @@
             type="button"
             class="inline-flex h-12 w-12 items-center justify-center rounded-full border border-blue-500/40 bg-blue-500/15 text-blue-100 shadow-2xl shadow-black/30 transition hover:bg-blue-500/25"
             aria-label="Open add element menu"
+            bind:this={addButton}
+            disabled={areaBusy}
             aria-expanded="false"
             on:click={toggleAddMenu}
           >
@@ -3601,6 +3782,19 @@
       </div>
     </Panel>
   </SvelteFlow>
+
+  {#if areaDraft && !movingArea}
+    <WirelessAreaEditor
+      area={areaDraft.area}
+      domainId={areaDraft.domainId}
+      saving={areaSaving}
+      error={areaError || (wirelessReady ? '' : 'Reload the lab before saving this area.')}
+      onSave={saveArea}
+      onPreview={(area) => areaPreview = area}
+      onAdvanced={openAdvancedWireless}
+      onCancel={cancelArea}
+    />
+  {/if}
 
   {#if !zenMode && selectedEdgeId}
     <div class="absolute bottom-4 left-4 z-20 rounded-xl border border-gray-700 bg-gray-900/95 p-3 text-xs text-gray-200 shadow-lg shadow-black/20 backdrop-blur">

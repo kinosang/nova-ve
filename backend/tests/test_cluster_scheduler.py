@@ -75,7 +75,7 @@ def radio_node(cluster_env):
     templates.mkdir()
     profiles = cluster_env.settings.IMAGES_DIR / "qemu" / "img" / "wireless_profiles"
     profiles.mkdir(parents=True)
-    (profiles / "radio@1.json").write_text(json.dumps({
+    ethernet = {
         "attachment": "ethernet",
         "transport": "ethernet",
         "receive": "fixed",
@@ -84,28 +84,29 @@ def radio_node(cluster_env):
             "kind": "ethernet", "format": "sample", "ethertype": 0x88B5,
             "header_length": 14, "frequency": {"source": "endpoint"}, "check_beacon": False,
         },
-        "roles": {
-            "ap": {
-                "inputs": ["ssid", "channel", "security", "psk"],
-                "seed": {"renderer": "files", "trigger": "ssid", "files": {"radio.json": "ap.json"}},
-            },
-            "sta": {"inputs": [], "seed": {"renderer": "none"}},
-        },
+    }
+    (profiles / "radio@1.json").write_text(json.dumps({
+        **ethernet,
+        "inputs": ["ssid", "channel", "security", "psk"],
+        "seed": {"renderer": "files", "trigger": "ssid", "files": {"radio.json": "seed.json"}},
     }), encoding="utf-8")
-    (profiles / "ap.json").write_text(json.dumps({
+    (profiles / "plain@1.json").write_text(json.dumps({
+        **ethernet, "inputs": [], "seed": {"renderer": "none"},
+    }), encoding="utf-8")
+    (profiles / "seed.json").write_text(json.dumps({
         "ssid": "${ssid}", "channel": "${channel}", "security": "${security}", "psk": "${psk}",
     }), encoding="utf-8")
     for name, endpoint in (
-        ("ethernet-ap", {"profile": "image:radio@1", "role": "ap", "interface_index": 1}),
-        ("ethernet-sta", {"profile": "image:radio@1", "role": "sta", "interface_index": 1}),
-        ("native-radio", {"profile": "builtin:vwifi-ath9k@1", "role": "ap"}),
+        ("ethernet-configured", {"profile": "image:radio@1", "interface_index": 1}),
+        ("ethernet-plain", {"profile": "image:plain@1", "interface_index": 1}),
+        ("native-radio", {"profile": "builtin:vwifi-ath9k@1"}),
     ):
         (templates / f"{name}.yml").write_text(json.dumps({
             "type": "qemu", "name": name, "ethernet": 2, "image_aliases": ["img"],
             "extras": {"wireless_endpoints": [{"id": "radio0", **endpoint}]},
         }), encoding="utf-8")
 
-    def wireless_node(node_id, *, template="ethernet-ap", **kwargs):
+    def wireless_node(node_id, *, template="ethernet-configured", **kwargs):
         return node(node_id, template=template, ethernet=2,
                     interfaces=[{"id": 0, "name": "eth0"}, {"id": 1, "name": "eth1"}], **kwargs)
 
@@ -281,9 +282,9 @@ def test_a_start_is_not_dispatched_after_the_node_changed_during_transfer(
 @pytest.mark.parametrize(
     ("template", "worker_caps", "expected"),
     [
-        ("ethernet-ap", {"wireless": True}, "wireless_protocol_unsupported"),
+        ("ethernet-configured", {"wireless": True}, "wireless_protocol_unsupported"),
         (
-            "ethernet-ap", {"wireless": True, "wireless_protocol": "nova-v2"},
+            "ethernet-configured", {"wireless": True, "wireless_protocol": "nova-v2"},
             "wireless_protocol_unsupported",
         ),
         (
@@ -342,9 +343,9 @@ def test_wireless_preflight_refusal_precedes_network_and_bulk_transfer(cluster_e
         assert host.requests == []
         assert host.network_calls == []
         assert [[(e["root"], e["path"]) for e in call.args[0]] for call in sync.call_args_list] == [[
-            ("images", "qemu/img/wireless_profiles/ap.json"),
             ("images", "qemu/img/wireless_profiles/radio@1.json"),
-            ("templates", "qemu/ethernet-ap.yml"),
+            ("images", "qemu/img/wireless_profiles/seed.json"),
+            ("templates", "qemu/ethernet-configured.yml"),
         ]]
         placement = cluster_registry.get(*KEY)
         assert placement["state"] == "failed"
@@ -379,8 +380,8 @@ def test_remote_wireless_start_verifies_only_joined_assets_with_existing_image(
         "nodes": [{
             "id": "radio", "kind": "qemu", "image": "img", "ethernet": 2,
             "extras": {"wireless_endpoints": [
-                {"id": "unjoined", "profile": "template:unused@1", "role": "ap"},
-                {"id": "serial", "profile": "template:serial@1", "role": "ap"},
+                {"id": "unjoined", "profile": "template:unused@1"},
+                {"id": "serial", "profile": "template:serial@1"},
             ]},
         }],
     }))
@@ -390,7 +391,7 @@ def test_remote_wireless_start_verifies_only_joined_assets_with_existing_image(
         (sidecars / f"{name}@1.json").write_text(json.dumps({
             "attachment": "virtio-serial", "transport": "wasm", "receive": "guest",
             "codec": {"kind": "wasm", "abi": 1, "module": f"{name}.wasm", "ports": [name]},
-            "roles": {"ap": {"inputs": [], "seed": {"renderer": "none"}}},
+            "inputs": [], "seed": {"renderer": "none"},
         }))
         (sidecars / f"{name}.wasm").write_bytes(wasm)
     (settings.IMAGES_DIR / "qemu/img/wireless_profiles/unrelated.txt").write_text("not needed")
@@ -488,12 +489,12 @@ def test_remote_wireless_start_verifies_only_joined_assets_with_existing_image(
         assert {path.relative_to(remote_roots["templates"]).as_posix()
                 for path in remote_roots["templates"].rglob("*") if path.is_file()} == {
             "paired/bundle.yml", "paired/bundle/wireless_profiles/serial@1.json",
-            "paired/bundle/wireless_profiles/serial.wasm", "qemu/ethernet-ap.yml",
+            "paired/bundle/wireless_profiles/serial.wasm", "qemu/ethernet-configured.yml",
         }
         assert {path.relative_to(remote_roots["images"]).as_posix()
                 for path in remote_roots["images"].rglob("*") if path.is_file()} == {
             "qemu/img/hda.qcow2", "qemu/img/wireless_profiles/radio@1.json",
-            "qemu/img/wireless_profiles/ap.json",
+            "qemu/img/wireless_profiles/seed.json",
         }
         assert (remote_roots["templates"] / "paired/bundle/wireless_profiles/serial.wasm").read_bytes() == wasm
 
@@ -695,8 +696,8 @@ def test_wireless_placement_refuses_peer_pin_even_with_a_data_holder(cluster_env
         other = await join(cluster_env, db, "other")
         lab = write_lab(cluster_env, [
             radio_node(1, placement_host_id=peer),
-            radio_node(2, placement_host_id=peer, template="ethernet-sta"),
-            radio_node(3, placement_host_id=other, template="ethernet-sta"),
+            radio_node(2, placement_host_id=peer, template="ethernet-plain"),
+            radio_node(3, placement_host_id=other, template="ethernet-plain"),
         ])
         lab["wireless_domains"] = [{"id": "rf", "name": "Radio", "members": [
             {"node_id": index, "endpoint": "radio0"} for index in (1, 2, 3)
@@ -726,7 +727,7 @@ def test_wireless_peer_pin_takes_precedence_over_old_assignment_only_after_wipe(
         await cluster_service.refresh_host(db, peer)
         lab = write_lab(cluster_env, [
             radio_node(1, placement_host_id=peer),
-            radio_node(2, placement_host_id=peer, template="ethernet-sta"),
+            radio_node(2, placement_host_id=peer, template="ethernet-plain"),
         ])
         await start(db, lab, 2)
         runtime = NodeRuntimeService()

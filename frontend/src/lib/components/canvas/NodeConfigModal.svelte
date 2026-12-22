@@ -1942,7 +1942,7 @@
                           <div class="space-y-0.5">
                             <div class="font-medium text-slate-100">
                               <span class="font-mono">{ep.id}</span>
-                              <span class="ml-1.5 text-slate-400">{ep.role} · {ep.transport}</span>
+                              <span class="ml-1.5 text-slate-400">{ep.transport}</span>
                               {#if typeof ep.interface_index === 'number'}
                                 <span class="ml-1 text-slate-400">· NIC {ep.interface_index}</span>
                               {/if}

@@ -850,9 +850,10 @@ _GENERIC_PROFILE = {
     "transport": "wasm",
     "receive": "guest",
     "codec": {"kind": "wasm", "abi": 1, "module": "demo.wasm", "ports": ["frames", "control"]},
-    "roles": {"ap": {"inputs": ["ssid"], "seed": {
+    "inputs": ["ssid"],
+    "seed": {
         "renderer": "files", "trigger": "ssid", "files": {"radio.cfg": "radio.in"},
-    }}},
+    },
 }
 _BUNDLE_TEMPLATE = (
     "type: qemu\nname: Generic radio\nethernet: 2\nimage_aliases: ['demo-*']\n"
@@ -863,7 +864,7 @@ _BUNDLE_TEMPLATE = (
     "  uuid: 87654321-1234-4234-8234-123456789abc\n"
     "  firstmac: '02:00:00:00:00:10'\n"
     "  wireless_endpoints:\n"
-    "    - {id: radio, profile: 'template:demo@1', role: ap}\n"
+    "    - {id: radio, profile: 'template:demo@1'}\n"
 )
 _BUNDLE_UPLOAD = "/api/library/templates/upload"
 _BUNDLE_DELETE = "/api/library/templates/qemu/generic-radio"
@@ -896,7 +897,7 @@ async def test_uploaded_zip_discovers_generic_processor_without_registration(
     from app.services import wireless
 
     if attachment == "ethernet":
-        template = _BUNDLE_TEMPLATE.replace("role: ap}", "role: ap, interface_index: 1}")
+        template = _BUNDLE_TEMPLATE.replace("demo@1'}", "demo@1', interface_index: 1}")
         profile = {
             **_GENERIC_PROFILE, "attachment": "ethernet",
             "codec": {"kind": "wasm", "abi": 1, "module": "demo.wasm"},
@@ -957,7 +958,6 @@ extras:
   wireless_endpoints:
     - id: radio0
       profile: template:sample@1
-      role: ap
       interface_index: 1
       frequency: 2437
 """)
@@ -970,10 +970,8 @@ extras:
     "header_length": 14, "frequency": {"source": "endpoint"},
     "check_beacon": true
   },
-  "roles": {
-    "ap": {"inputs": [], "seed": {"renderer": "none"}},
-    "sta": {"inputs": [], "seed": {"renderer": "none"}}
-  }
+  "inputs": [],
+  "seed": {"renderer": "none"}
 }""")
     files = {"file": ("sample-radio.zip", stream.getvalue(), "application/zip")}
     response = (await client.post(_BUNDLE_UPLOAD, files=files)).json()
@@ -1005,7 +1003,7 @@ async def test_bundle_upload_validates_and_discovers_assets_used_only_by_an_imag
         "wireless_endpoint_versions:\n"
         "  - image_aliases: ['demo-2*']\n"
         "    wireless_endpoints:\n"
-        "      - {id: alternate, profile: 'template:alternate@1', role: ap}\n"
+        "      - {id: alternate, profile: 'template:alternate@1'}\n"
     )
     profile = {**_GENERIC_PROFILE, "default_frequency": 2437}
     files = _radio_bundle(template=template, overrides={
@@ -1047,13 +1045,13 @@ async def test_template_upload_bounds_stream_before_publishing_or_parsing(client
     (_BUNDLE_TEMPLATE, {"wireless_profiles/radio.in": None}, "seed resource"),
     (_BUNDLE_TEMPLATE, {"wireless_profiles/unused.cfg": "value=unused\n"}, "unreferenced"),
     (_BUNDLE_TEMPLATE.replace("demo@1", "demo@2"), {}, "version @1"),
-    (_BUNDLE_TEMPLATE.replace("role: ap}", "role: ap, interface_index: 0}"), {}, "only valid"),
-    (_BUNDLE_TEMPLATE + "    - {id: spare, profile: 'template:demo@1', role: ap}\n", {}, "port"),
+    (_BUNDLE_TEMPLATE.replace("demo@1'}", "demo@1', interface_index: 0}"), {}, "only valid"),
+    (_BUNDLE_TEMPLATE + "    - {id: spare, profile: 'template:demo@1'}\n", {}, "port"),
     (_BUNDLE_TEMPLATE + (
         "wireless_endpoint_versions:\n"
         "  - image_aliases: ['demo-2*']\n"
         "    wireless_endpoints:\n"
-        "      - {id: replacement, profile: 'template:missing@1', role: ap}\n"
+        "      - {id: replacement, profile: 'template:missing@1'}\n"
     ), {}, "template:missing@1"),
     ("type: docker\nname: Not QEMU\n", {}, "QEMU"),
     (_BUNDLE_TEMPLATE + "  qemu_options: '-debugcon stdio'\n", {}, "qemu_options"),
@@ -1212,10 +1210,10 @@ async def test_delete_bundle_preserves_unowned_assets_and_blocks_referenced_temp
 async def test_bundle_delete_hides_staged_assets_and_restores_them_on_failure(client, lib_settings, monkeypatch):
     from pathlib import Path
 
-    profile = {**_GENERIC_PROFILE, "roles": {"ap": {"inputs": ["ssid"], "seed": {
+    profile = {**_GENERIC_PROFILE, "seed": {
         "renderer": "files", "trigger": "ssid",
         "files": {"radio.json": "radio.json", "reserve.cfg": "reserve.in"},
-    }}}}
+    }}
     seed = b'{"type":"qemu","name":"Seed data","network":"${ssid}"}'
     files = _radio_bundle(overrides={
         "wireless_profiles/demo@1.json": json.dumps(profile),

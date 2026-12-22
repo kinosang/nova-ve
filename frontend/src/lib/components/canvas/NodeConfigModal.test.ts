@@ -396,12 +396,12 @@ describe('NodeConfigModal wireless section', () => {
       wirelessAvailable: {
         '9': [
           {
-            id: 'radio0', transport: 'ethernet', role: 'ap', interface_index: 0, frequency: 2412,
+            id: 'radio0', transport: 'ethernet', interface_index: 0, frequency: 2412,
             profile: 'template:lab-radio@1', profile_digest: 'a'.repeat(64), attachment: 'ethernet',
             receive: 'fixed', inputs: ['ssid'], seed_trigger: 'ssid', required_inputs: [],
           },
           {
-            id: 'radio1', transport: 'vwifi-ath9k', role: 'ap',
+            id: 'radio1', transport: 'vwifi-ath9k',
             profile: 'builtin:vwifi-ath9k@1', profile_digest: 'b'.repeat(64), attachment: 'vwifi-ath9k',
             receive: 'guest', inputs: [], seed_trigger: null, required_inputs: [],
           },

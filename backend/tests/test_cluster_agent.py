@@ -70,10 +70,8 @@ def _write_ethernet_profile(template):
             "header_length": 14, "frequency": {"source": "endpoint"},
             "check_beacon": False,
         },
-        "roles": {
-            "ap": {"inputs": [], "seed": {"renderer": "none"}},
-            "sta": {"inputs": [], "seed": {"renderer": "none"}},
-        },
+        "inputs": [],
+        "seed": {"renderer": "none"},
     }), encoding="utf-8")
 
 
@@ -84,13 +82,13 @@ def radio_templates(cluster_env):
     ethernet = templates / "ethernet-radio.yml"
     ethernet.write_text(
         "type: qemu\nname: Ethernet radio\nethernet: 1\nextras:\n  wireless_endpoints:\n"
-        '    - {id: radio0, profile: "template:radio@1", role: ap, interface_index: 0}\n',
+        '    - {id: radio0, profile: "template:radio@1", interface_index: 0}\n',
         encoding="utf-8",
     )
     _write_ethernet_profile(ethernet)
     (templates / "native-radio.yml").write_text(
         "type: qemu\nname: Native radio\nethernet: 1\nextras:\n  wireless_endpoints:\n"
-        '    - {id: radio0, profile: "builtin:vwifi-ath9k@1", role: sta}\n',
+        '    - {id: radio0, profile: "builtin:vwifi-ath9k@1"}\n',
         encoding="utf-8",
     )
 
@@ -136,8 +134,8 @@ def test_identifiers_cannot_leave_the_agent_directories(cluster_env, runtime):
 
 @pytest.mark.parametrize(
     "changed",
-    [{"profile_digest": "0" * 64}, {"role": "sta"}, {"interface_index": 1}, {"frequency": 2412}],
-    ids=["descriptor", "role", "ethernet-index", "frequency"],
+    [{"profile_digest": "0" * 64}, {"interface_index": 1}, {"frequency": 2412}],
+    ids=["descriptor", "ethernet-index", "frequency"],
 )
 def test_wireless_commit_revalidates_the_actual_launch_snapshot(cluster_env, radio_templates, monkeypatch, changed):
     from app.services import wireless
@@ -178,6 +176,7 @@ def test_wireless_commit_revalidates_the_actual_launch_snapshot(cluster_env, rad
     ("intent_change", "peer_host", "expected"),
     [
         ({"digest": "0" * 64}, HOST_ID, "wireless_profile_mismatch"),
+        ({"role": "ap"}, HOST_ID, "wireless_profile_mismatch"),
         ({"protocol": "legacy"}, HOST_ID, "wireless_protocol_unsupported"),
         ({}, "a-different-host", "wireless_cross_host"),
     ],
@@ -291,8 +290,8 @@ def test_ethernet_wireless_preflight_accepts_without_probing_radio_or_writing_fi
 
 
 @pytest.mark.parametrize("unjoined", [
-    '    - {id: unused, profile: "template:radio@1", role: sta, interface_index: 0}\n',
-    '    - {id: unused, profile: "builtin:vwifi-ath9k@1", role: sta}\n',
+    '    - {id: unused, profile: "template:radio@1", interface_index: 0}\n',
+    '    - {id: unused, profile: "builtin:vwifi-ath9k@1"}\n',
 ], ids=["ethernet", "pci"])
 def test_wireless_preflight_rejects_changed_radio_ordinal_before_writing_files(cluster_env, unjoined):
     from app.services import wireless
@@ -307,7 +306,7 @@ def test_wireless_preflight_rejects_changed_radio_ordinal_before_writing_files(c
     template = cluster_env.settings.USER_TEMPLATES_DIR / "qemu" / "worker-radio.yml"
     _write_ethernet_profile(template)
     header = "type: qemu\nname: Worker radio\nethernet: 1\nextras:\n  wireless_endpoints:\n"
-    radio = '    - {id: radio0, profile: "builtin:vwifi-ath9k@1", role: ap}\n'
+    radio = '    - {id: radio0, profile: "builtin:vwifi-ath9k@1"}\n'
     template.write_text(header + radio, encoding="utf-8")
     controller_members = wireless.members(lab, 1)
     assert [(m["endpoint"], m["endpoint_index"]) for m in controller_members] == [("radio0", 0)]

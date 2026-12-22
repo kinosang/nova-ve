@@ -35,10 +35,12 @@ _KEY_PART_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 _PSK_RE = re.compile(rf"^[\x20-\x7e]{{{MIN_PSK_CHARS},{MAX_PSK_CHARS}}}$")
 
-_DOMAIN_ALLOWED_KEYS = frozenset({"id", "name", "mode", "meters_per_unit", "members"})
+_DOMAIN_ALLOWED_KEYS = frozenset({"id", "name", "mode", "meters_per_unit", "members", "area"})
+_AREA_KEYS = frozenset({"left", "top", "width", "height"})
 _MEMBER_ALLOWED_KEYS = frozenset({
     "node_id",
     "endpoint",
+    "auto",
     "ssid",
     "channel",
 
@@ -47,10 +49,10 @@ _MEMBER_ALLOWED_KEYS = frozenset({
     "clear_psk",
     "psk_saved",
 })
-_ENDPOINT_ALLOWED_KEYS = frozenset({"id", "profile", "role", "interface_index", "frequency"})
+_ENDPOINT_ALLOWED_KEYS = frozenset({"id", "profile", "interface_index", "frequency"})
 _DORMANT_MEMBER_FIELDS = ("ssid", "channel", "security")
 _PUBLIC_ENDPOINT_FIELDS = (
-    "id", "profile", "profile_digest", "transport", "role", "attachment",
+    "id", "profile", "profile_digest", "transport", "attachment",
     "receive", "interface_index", "frequency", "inputs",
 )
 
@@ -163,11 +165,7 @@ def validate_template_endpoints(
         if not isinstance(reference, str) or not wireless_profiles.PROFILE_RE.fullmatch(reference):
             raise ValueError(f"{where}.profile must use builtin:, template: or image: and version @1.")
 
-        role = item.get("role")
-        if not isinstance(role, str) or role not in wireless_profiles.ROLES:
-            raise ValueError(f"{where}.role must be one of {', '.join(sorted(wireless_profiles.ROLES))}.")
-
-        entry = {"id": ep_id, "profile": reference, "role": role}
+        entry = {"id": ep_id, "profile": reference}
         iface_idx = item.get("interface_index")
         if iface_idx is not None:
             if not _is_int(iface_idx) or iface_idx < 0:
@@ -187,7 +185,7 @@ def validate_template_endpoints(
             entry["frequency"] = frequency
 
         if reference.startswith("builtin:"):
-            rules = wireless_profiles.resolve(reference, role)
+            rules = wireless_profiles.resolve(reference)
             _check_endpoint_attachment(entry, rules, where)
         normalized.append(entry)
     return normalized
@@ -265,9 +263,9 @@ def _template_endpoints(
         if only is not None and endpoint_id not in only:
             continue
 
-        reference, role = declaration["profile"], declaration["role"]
+        reference = declaration["profile"]
         directory = service.wireless_profile_directory(template, image, reference)
-        rules = wireless_profiles.resolve(reference, role, directory)
+        rules = wireless_profiles.resolve(reference, directory)
         where = f"Wireless endpoint {endpoint_id!r} on template {template_key!r}"
         _check_endpoint_attachment(declaration, rules, where, seen_serial_ports=seen_serial_ports)
         if not keep_wasm:
@@ -392,6 +390,16 @@ def _member_host(lab_id: str, node_id: int, node: dict[str, Any]) -> str | None:
     return cluster_registry.local_id
 
 
+def _validate_area(raw: Any) -> dict[str, int]:
+    if not isinstance(raw, dict) or raw.keys() != _AREA_KEYS:
+        raise ValueError("Wireless area must contain left, top, width and height.")
+    if any(not _is_int(value) for value in raw.values()):
+        raise ValueError("Wireless area coordinates and dimensions must be integers.")
+    if raw["width"] <= 0 or raw["height"] <= 0:
+        raise ValueError("Wireless area width and height must be positive.")
+    return raw
+
+
 def _domain_members(domain: Any) -> list[dict[str, Any]]:
     if not isinstance(domain, dict):
         raise ValueError("Each wireless domain must be an object.")
@@ -406,6 +414,8 @@ def _member_identity(raw: Any) -> tuple[int, str]:
         raise ValueError("Each wireless domain member must be an object.")
     if unknown := raw.keys() - _MEMBER_ALLOWED_KEYS:
         raise ValueError(f"Unsupported wireless member field(s): {', '.join(sorted(map(str, unknown)))}.")
+    if "auto" in raw and raw["auto"] is not True:
+        raise ValueError("Wireless member auto must be true when present.")
     node_id = raw.get("node_id")
     if not _is_int(node_id) or node_id < 1:
         raise ValueError("Wireless member node_id must be a positive integer.")
@@ -415,26 +425,13 @@ def _member_identity(raw: Any) -> tuple[int, str]:
     return node_id, endpoint_id
 
 
-def _normalize_member(
-    raw: dict[str, Any],
+def _check_member_interface(
     member_key: tuple[int, str],
-    *,
-    domain_id: str,
     node: dict[str, Any],
     ep: dict[str, Any],
     wired: dict[tuple[int, int], str],
-    seen_members: dict[tuple[int, str], str],
-    domain_hosts: set[str | None],
-    lab_id: str,
-    previous_members: dict[tuple[int, str], dict[str, Any]],
-) -> dict[str, Any]:
+) -> None:
     node_id, endpoint_id = member_key
-    if member_key in seen_members:
-        raise ValueError(
-            f"Node {node_id} endpoint {endpoint_id!r} is already a member of domain {seen_members[member_key]!r}."
-        )
-    seen_members[member_key] = domain_id
-
     if ep["attachment"] == "ethernet":
         iface_idx = ep["interface_index"]
         iface_count = _node_interface_count(node)
@@ -455,6 +452,29 @@ def _normalize_member(
                 f"is already connected by wired link {link_id!r}."
             )
 
+
+def _normalize_member(
+    raw: dict[str, Any],
+    member_key: tuple[int, str],
+    *,
+    domain_id: str,
+    has_area: bool,
+    node: dict[str, Any],
+    ep: dict[str, Any],
+    wired: dict[tuple[int, int], str],
+    seen_members: dict[tuple[int, str], str],
+    domain_hosts: set[str | None],
+    lab_id: str,
+    previous_members: dict[tuple[int, str], dict[str, Any]],
+) -> dict[str, Any]:
+    node_id, endpoint_id = member_key
+    if member_key in seen_members:
+        raise ValueError(
+            f"Node {node_id} endpoint {endpoint_id!r} is already a member of domain {seen_members[member_key]!r}."
+        )
+    seen_members[member_key] = domain_id
+    _check_member_interface(member_key, node, ep, wired)
+
     host = _member_host(lab_id, node_id, node)
     if host == "__auto__":
         raise ValueError(
@@ -465,7 +485,7 @@ def _normalize_member(
         raise ValueError(f"Wireless domain {domain_id!r} cannot span multiple compute hosts.")
 
     previous = previous_members.get(member_key, {})
-    allowed = {"node_id", "endpoint", "psk_saved", *ep["inputs"]}
+    allowed = {"node_id", "endpoint", "psk_saved", "auto", *ep["inputs"]}
     if "psk" in allowed:
         allowed.add("clear_psk")
     if unsupported := raw.keys() - allowed:
@@ -480,6 +500,8 @@ def _normalize_member(
             )
         raw = {key: value for key, value in raw.items() if key in allowed}
     member: dict[str, Any] = {"node_id": node_id, "endpoint": endpoint_id}
+    if has_area and raw.get("auto") is True:
+        member["auto"] = True
 
     ssid = raw.get("ssid")
     if ssid is not None:
@@ -634,12 +656,15 @@ def validate_domains(
             joined.setdefault(key[0], set()).add(key[1])
             pending.append((key, raw_member))
         pending_members.append(pending)
-        normalized.append({
+        domain = {
             "id": domain_id,
             "name": name,
             "mode": mode,
             "meters_per_unit": scale_value,
-        })
+        }
+        if "area" in raw_domain:
+            domain["area"] = _validate_area(raw_domain["area"]).copy()
+        normalized.append(domain)
 
     for domain, pending in zip(normalized, pending_members, strict=True):
         domain_hosts: set[str | None] = set()
@@ -663,6 +688,7 @@ def validate_domains(
                 raw_member,
                 key,
                 domain_id=domain["id"],
+                has_area="area" in domain,
                 node=node,
                 ep=endpoint,
                 wired=wired,

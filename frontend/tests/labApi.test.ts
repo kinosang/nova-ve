@@ -293,6 +293,7 @@ describe('labApi.createLayoutDebouncer', () => {
       const debouncer = createLayoutDebouncer('demo.json', {
         delayMs: 500,
         versionProvider: () => 12,
+        labIdentity: 'original-lab',
       });
 
       debouncer.pushNodePosition(5, 1, 2);
@@ -300,6 +301,30 @@ describe('labApi.createLayoutDebouncer', () => {
 
       const [, init] = fetchMock.mock.calls[0];
       expect(init.headers['If-Match']).toBe('12');
+      expect(init.headers['x-nova-lab-id']).toBe('original-lab');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('discards the old drag instead of retrying when another lab reuses the same path and revision', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: false, status: 412,
+      json: async () => ({ code: 412, reason: 'lab_identity_changed' }),
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const debouncer = createLayoutDebouncer('demo.json', {
+        labIdentity: 'first-lab', versionProvider: () => 3,
+      });
+      debouncer.pushNodePosition(2, 5, 6);
+      await debouncer.flush();
+      expect(fetchMock.mock.calls[0][1].headers).toMatchObject({
+        'x-nova-lab-id': 'first-lab', 'If-Match': '3',
+      });
+      await debouncer.flush();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(debouncer.pendingPositionIds().nodeIds.has(2)).toBe(false);
     } finally {
       vi.unstubAllGlobals();
     }

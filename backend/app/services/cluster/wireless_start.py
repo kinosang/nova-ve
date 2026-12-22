@@ -15,7 +15,7 @@ from app.services.cluster.protocol import ClusterError
 PROTOCOL = "nova-v1"
 _FIELDS = (
     "node_id", "domain_id", "mode", "meters_per_unit", "endpoint", "profile", "profile_digest",
-    "role", "attachment", "transport", "receive", "interface_index", "endpoint_index", "frequency",
+    "attachment", "transport", "receive", "interface_index", "endpoint_index", "frequency",
     "ssid", "channel", "security",
 )
 
@@ -66,11 +66,10 @@ def artifact_manifest(
             for endpoint in selected:
                 if endpoint not in declarations:
                     raise ValueError("A selected endpoint is no longer declared.")
-                declaration = declarations[endpoint]
-                reference, role = declaration["profile"], declaration["role"]
+                reference = declarations[endpoint]["profile"]
                 directory = service.wireless_profile_directory(template, image, reference)
                 names: set[str] = set()
-                rules = wireless_profiles.resolve(reference, role, directory, resources=names)
+                rules = wireless_profiles.resolve(reference, directory, resources=names)
                 if member_node_id == node_id and expected[endpoint] != rules["profile_digest"]:
                     raise ValueError("A selected wireless profile changed during start preparation.")
                 if directory is None:

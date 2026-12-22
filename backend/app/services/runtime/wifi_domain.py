@@ -67,7 +67,7 @@ _ENDPOINT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _PROFILE_DIGEST = re.compile(r"[0-9a-f]{64}")
 _JOIN_ID = re.compile(r"[0-9a-f]{32}")
 _ENDPOINT_FIELDS = (
-    "key", "node_id", "endpoint", "domain_id", "transport", "attachment", "role",
+    "key", "node_id", "endpoint", "domain_id", "transport", "attachment",
     "directory", "socket", "mac", "profile", "profile_digest", "receive",
     "codec", "interface_index", "frequency", "channel",
 )
@@ -1556,7 +1556,6 @@ def join_domain(
                     "attachment": m["attachment"],
                     "receive": m["receive"],
                     "codec": m["codec"],
-                    "role": str(m["role"]),
                     "directory": str(radio_dir),
                     "socket": str(_endpoint_socket_path(radio_dir, ep_id)),
                     "mac": mac,

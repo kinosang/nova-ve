@@ -115,7 +115,7 @@ def _validate_assets(template: TemplateDefinition, directory: Path, assets: dict
             reference = endpoint["profile"]
             if not reference.startswith("template:"):
                 continue
-            rule = wireless_profiles.resolve(reference, endpoint["role"], (directory, (_PROFILE_DIR,)), resources=resources)
+            rule = wireless_profiles.resolve(reference, (directory, (_PROFILE_DIR,)), resources=resources)
             _check_endpoint_attachment(
                 endpoint, rule, f"Wireless endpoint {endpoint['id']!r}", seen_serial_ports=serial_ports,
             )
