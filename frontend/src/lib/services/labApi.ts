@@ -11,7 +11,7 @@
  * are ever sent to the server.
  */
 
-import type { LabViewport, LinkStyle } from '$lib/types';
+import type { LabViewport, LinkStyle, WirelessDomain, WirelessSnapshot } from '$lib/types';
 
 export interface LayoutNodePosition {
   id: number;
@@ -277,12 +277,14 @@ export function createLayoutDebouncer(
           suppressToast: true,
           ifMatch,
         });
+        inflightIds = { nodeIds: new Set(), networkIds: new Set() };
         opts.onApplied?.(result);
       } catch (error) {
         // Keep the payload queued: pending() stays true and the next push
         // or flush retries it. Dropping it here is what made a transient
         // failure silently revert the canvas on the next reload.
         requeue(payload);
+        inflightIds = { nodeIds: new Set(), networkIds: new Set() };
         if (opts.onError) {
           opts.onError(error);
         }
@@ -365,4 +367,127 @@ export function createLayoutDebouncer(
       return { nodeIds, networkIds };
     },
   };
+}
+
+export class WirelessApiError extends Error {
+  readonly statusCode: number;
+  readonly reason?: string;
+  readonly serverRevision: number | null;
+  readonly nodeId?: number;
+  readonly unauthorized: boolean;
+
+  constructor(
+    message: string,
+    options?: {
+      statusCode?: number;
+      reason?: string;
+      serverRevision?: number | null;
+      nodeId?: number;
+      unauthorized?: boolean;
+    }
+  ) {
+    super(message);
+    this.name = 'WirelessApiError';
+    this.statusCode = options?.statusCode ?? 0;
+    this.reason = options?.reason;
+    this.serverRevision = options?.serverRevision ?? null;
+    this.nodeId = options?.nodeId;
+    this.unauthorized = options?.unauthorized ?? false;
+  }
+}
+
+export interface WirelessRequestOptions {
+  ifMatch?: string | number | null;
+  labIdentity?: string | null;
+}
+
+function wirelessUrl(labPath: string): string {
+  const encoded = labPath
+    .replace(/^\/+/, '')
+    .split('/')
+    .filter(Boolean)
+    .map(encodeURIComponent)
+    .join('/');
+  return `/api/labs/${encoded}/wireless`;
+}
+
+function normalizeWirelessSnapshot(
+  data: Partial<WirelessSnapshot> | undefined,
+  fallbackRevision: number | null = null
+): WirelessSnapshot {
+  return {
+    wireless_domains: Array.isArray(data?.wireless_domains) ? data.wireless_domains : [],
+    revision: typeof data?.revision === 'number' ? data.revision : fallbackRevision,
+    available: data?.available && typeof data.available === 'object' ? data.available : {},
+    status: data?.status && typeof data.status === 'object' ? data.status : {},
+  };
+}
+
+interface WirelessEnvelope {
+  code?: number;
+  status?: string;
+  message?: string;
+  reason?: string;
+  revision?: number;
+  node_id?: number;
+  data?: Partial<WirelessSnapshot>;
+}
+
+export async function getWireless(labPath: string): Promise<WirelessSnapshot> {
+  const response = await fetch(wirelessUrl(labPath), {
+    method: 'GET',
+    credentials: 'include',
+  });
+  const body = (await response.json().catch(() => null)) as WirelessEnvelope | null;
+  const effectiveCode = body?.code ?? response.status;
+  if (response.status === 401 || effectiveCode === 401 || body?.status === 'unauthorized') {
+    throw new WirelessApiError(body?.message || 'Your session has expired.', {
+      statusCode: effectiveCode,
+      unauthorized: true,
+    });
+  }
+  if (!response.ok || body?.status === 'fail' || body?.status === 'error' || effectiveCode >= 400) {
+    throw new WirelessApiError(body?.message || `GET wireless failed with status ${response.status}`, {
+      statusCode: effectiveCode,
+      reason: body?.reason,
+    });
+  }
+  return normalizeWirelessSnapshot(body?.data, typeof body?.revision === 'number' ? body.revision : null);
+}
+
+export async function putWireless(
+  labPath: string,
+  wirelessDomains: WirelessDomain[],
+  opts: WirelessRequestOptions = {}
+): Promise<WirelessSnapshot> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (opts.ifMatch !== null && opts.ifMatch !== undefined && opts.ifMatch !== '') {
+    headers['If-Match'] = String(opts.ifMatch);
+  }
+  if (opts.labIdentity) {
+    headers['x-nova-lab-id'] = opts.labIdentity;
+  }
+  const response = await fetch(wirelessUrl(labPath), {
+    method: 'PUT',
+    headers,
+    credentials: 'include',
+    body: JSON.stringify({ wireless_domains: wirelessDomains }),
+  });
+  const body = (await response.json().catch(() => null)) as WirelessEnvelope | null;
+  const effectiveCode = body?.code ?? response.status;
+  if (response.status === 401 || effectiveCode === 401 || body?.status === 'unauthorized') {
+    throw new WirelessApiError(body?.message || 'Your session has expired.', {
+      statusCode: effectiveCode,
+      unauthorized: true,
+    });
+  }
+  if (!response.ok || body?.status === 'fail' || body?.status === 'error' || effectiveCode >= 400) {
+    throw new WirelessApiError(body?.message || `PUT wireless failed with status ${response.status}`, {
+      statusCode: effectiveCode,
+      reason: body?.reason,
+      serverRevision: typeof body?.revision === 'number' ? body.revision : null,
+      nodeId: typeof body?.node_id === 'number' ? body.node_id : undefined,
+    });
+  }
+  return normalizeWirelessSnapshot(body?.data, typeof body?.revision === 'number' ? body.revision : null);
 }

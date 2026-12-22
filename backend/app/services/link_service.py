@@ -537,6 +537,17 @@ class LinkService:
                                 ex_iface_key[1],
                             )
 
+            from app.services import wireless
+
+            for node_id, interface_index in new_iface_keys:
+                reserved = wireless.reserved_interfaces(data, node_id)
+                if interface_index in reserved:
+                    domain_id = reserved[interface_index]["domain_id"]
+                    raise ValueError(
+                        f"node {node_id} interface {interface_index} is already reserved by "
+                        f"wireless domain {domain_id!r}"
+                    )
+
             # Snapshot pre-write state so we can roll back lab.json if
             # post-write hot-attach (US-204) fails. ``read_lab_json_static``
             # synthesises ``topology`` from links[]; we strip that derived

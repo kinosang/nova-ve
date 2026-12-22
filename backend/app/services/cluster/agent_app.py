@@ -52,18 +52,24 @@ def create_agent_app(core: AgentCore, host_id: str) -> FastAPI:
     def operation(operation_id: str):
         return core.operation(operation_id)
 
+    def require_wireless_target(payload: dict[str, Any]) -> None:
+        start = payload.get("wireless_start")
+        if isinstance(start, dict):
+            require_identity(start.get("host_id"))
+
     @router.post("/operations")
     def execute(body: dict[str, Any]):
+        require_wireless_target(body)
         return core.execute(body)
 
     @router.post("/query")
     def query(body: dict[str, Any]):
-        return {
-            "result": core.query(
-                str(body.get("name")), str(body.get("lab_id")), int(body.get("node_id")),
-                body.get("args") or {},
-            )
-        }
+        name, args = str(body.get("name")), body.get("args") or {}
+        if name == "wireless_preflight":
+            require_wireless_target(args)
+        elif name == "wireless_sync":
+            require_identity(args.get("host_id"))
+        return {"result": core.query(name, str(body.get("lab_id")), int(body.get("node_id")), args)}
 
     @router.post("/snapshot")
     def snapshot(body: dict[str, Any]):
@@ -104,7 +110,7 @@ def create_agent_app(core: AgentCore, host_id: str) -> FastAPI:
 
     @router.post("/artifacts/check")
     def check_artifacts(body: dict[str, Any]):
-        return {"missing": core.check_artifacts(body.get("entries") or [])}
+        return {"missing": core.check_artifacts(body.get("entries") or []), "immutable": True}
 
     async def spool(request: Request):
         handle = tempfile.TemporaryFile()
@@ -114,7 +120,7 @@ def create_agent_app(core: AgentCore, host_id: str) -> FastAPI:
         return handle
 
     @router.put("/artifacts/{root}")
-    async def receive_artifact(root: str, path: str, sha256: str, request: Request):
+    async def receive_artifact(root: str, path: str, sha256: str, request: Request, immutable: bool = False):
         target = core
         # Stream straight into the destination filesystem; images can exceed /tmp.
         loop = asyncio.get_running_loop()
@@ -127,7 +133,7 @@ def create_agent_app(core: AgentCore, host_id: str) -> FastAPI:
                 except StopAsyncIteration:
                     return
 
-        await run_in_threadpool(target.receive_artifact, root, path, sha256, chunks())
+        await run_in_threadpool(target.receive_artifact, root, path, sha256, chunks(), immutable=immutable)
         return {"ok": True}
 
     @router.put("/docker/images")

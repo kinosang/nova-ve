@@ -19,6 +19,7 @@ import yaml
 from starlette.concurrency import run_in_threadpool
 
 from app.config import get_settings
+from app.services import wireless_profiles
 from app.services.icon_assets import (
     ICON_MEDIA_TYPES,
     ICON_TYPE_TO_FILENAME,
@@ -293,12 +294,35 @@ def validate_paired_template(data: dict[str, Any]) -> str | None:
                 config_backup=child_recipe,
                 source=child_source,
             )
+            child_extras = (
+                child.get("extras") if isinstance(child.get("extras"), dict) else {}
+            )
             if child_kind == "qemu":
                 # #698 — same hard-invalid check as standalone templates.
-                child_extras = (
-                    child.get("extras") if isinstance(child.get("extras"), dict) else {}
-                )
                 _validate_qemu_options(child_extras.get("qemu_options"), child_source)
+                if child_extras.get("wireless_endpoints") is not None:
+                    from app.services.wireless import validate_template_endpoints
+
+                    try:
+                        validate_template_endpoints(
+                            child_extras["wireless_endpoints"],
+                            ethernet=_safe_paired_ethernet_count(child),
+                            source=child_source,
+                        )
+                    except ValueError as exc:
+                        raise TemplateError(str(exc)) from exc
+                _validate_wireless_endpoint_versions(
+                    child.get("wireless_endpoint_versions"),
+                    ethernet=_safe_paired_ethernet_count(child),
+                    source=child_source,
+                )
+            elif (
+                child_extras.get("wireless_endpoints") is not None
+                or child.get("wireless_endpoint_versions") is not None
+            ):
+                raise TemplateError(
+                    f"Wireless endpoints are only supported on qemu templates (got {child_kind!r} on {child_source})."
+                )
         except TemplateError as exc:
             return f"child {child_id!r} {exc}"
 
@@ -1166,6 +1190,10 @@ class TemplateError(Exception):
     pass
 
 
+class TemplateNotFound(TemplateError):
+    pass
+
+
 class ImageUploadConflict(TemplateError):
     pass
 
@@ -1209,6 +1237,44 @@ def _validate_image_aliases(payload: Any, source: str) -> list[str]:
             )
         aliases.append(item.strip().lower())
     return aliases
+
+
+def _validate_wireless_endpoint_versions(
+    payload: Any, *, ethernet: int, source: str
+) -> list[dict[str, Any]]:
+    if payload is None:
+        return []
+    if not isinstance(payload, list):
+        raise TemplateError(
+            f"wireless_endpoint_versions on {source} must be a list of version rules."
+        )
+    from app.services.wireless import validate_template_endpoints
+
+    rules: list[dict[str, Any]] = []
+    for idx, entry in enumerate(payload):
+        where = f"{source}::wireless_endpoint_versions[{idx}]"
+        if not isinstance(entry, dict):
+            raise TemplateError(f"{where} must be an object.")
+        unknown = set(entry) - {"image_aliases", "wireless_endpoints"}
+        if unknown:
+            raise TemplateError(
+                f"{where} has unsupported field(s): {', '.join(sorted(map(str, unknown)))}."
+            )
+        aliases = _validate_image_aliases(entry.get("image_aliases"), source=where)
+        if not aliases:
+            raise TemplateError(f"{where}.image_aliases must be a non-empty list of strings.")
+        try:
+            endpoints = validate_template_endpoints(
+                entry.get("wireless_endpoints"),
+                ethernet=ethernet,
+                source=where,
+            )
+        except ValueError as exc:
+            raise TemplateError(str(exc)) from exc
+        if not endpoints:
+            raise TemplateError(f"{where}.wireless_endpoints must be a non-empty list.")
+        rules.append({"image_aliases": aliases, "wireless_endpoints": endpoints})
+    return rules
 
 
 def _matches_template_image_name(template: "TemplateDefinition", image_name: str) -> bool:
@@ -1628,6 +1694,15 @@ _TEMPLATE_CACHE: dict[str, tuple[tuple, list["TemplateDefinition"]]] = {}
 _TEMPLATE_CACHE_LOCK = threading.Lock()
 
 
+def _template_paths(root: Path, pattern: str) -> Iterator[Path]:
+    for path in root.rglob(pattern):
+        if any(part.casefold() == wireless_profiles.PROFILE_DIRNAME
+               for part in path.relative_to(root).parts[:-1]):
+            continue
+        if path.is_file():
+            yield path
+
+
 def invalidate_template_cache() -> None:
     """Drop cached template definitions; call after writing template files."""
     with _TEMPLATE_CACHE_LOCK:
@@ -1671,6 +1746,21 @@ class TemplateDefinition:
     config_backup: ConfigBackupRecipe | None = None
     # #693 — declared startup-config and recovery axes; never inferred.
     config_capabilities: ConfigCapabilities = field(default_factory=ConfigCapabilities)
+    wireless_endpoint_versions: list[dict[str, Any]] = field(default_factory=list)
+    _wireless_source: tuple[Path, Path] | None = field(default=None, repr=False)
+
+    def wireless_endpoints_for_image(self, image_name: Any) -> list[dict[str, Any]]:
+        image_match = image_name.strip().lower() if isinstance(image_name, str) else ""
+        if image_match:
+            for rule in self.wireless_endpoint_versions:
+                if any(
+                    fnmatchcase(image_match, alias)
+                    if "*" in alias
+                    else alias in image_match or image_match in alias
+                    for alias in rule["image_aliases"]
+                ):
+                    return rule["wireless_endpoints"]
+        return self.extras.get("wireless_endpoints") or []
 
     @property
     def custom_icon(self) -> str | None:
@@ -1747,15 +1837,32 @@ class TemplateService:
             for template in templates:
                 if template.type == template_type and template.key == wanted:
                     return template
-        raise TemplateError(f"Template {key} does not exist for type {template_type}.")
+        raise TemplateNotFound(f"Template {key} does not exist for type {template_type}.")
+
+    def wireless_profile_directory(
+        self, template: TemplateDefinition, image_name: Any, reference: str
+    ) -> wireless_profiles.ProfileDirectory | None:
+        scope = reference.split(":", 1)[0]
+        if scope == "template":
+            if template._wireless_source is None:
+                raise ValueError(f"Wireless profile {reference!r} has no managed template source.")
+            return wireless_profiles.template_directory(*template._wireless_source, reference)
+        if scope == "image":
+            if not wireless_profiles.valid_image_name(image_name) or not (
+                image_name == template.raw.get("image") if template.paired_parent is not None
+                else _matches_template_image_name(template, image_name)
+            ):
+                raise ValueError(f"Wireless profile {reference!r} requires a matching managed image.")
+            return self.images_dir, (template.type, image_name, wireless_profiles.PROFILE_DIRNAME)
+        return None
 
     def _read_user_template_payloads(self) -> Iterator[tuple[Path, Any]]:
         user_templates_dir = getattr(self, "user_templates_dir", None)
         if user_templates_dir is None or not user_templates_dir.exists():
             return
         paths = [
-            *user_templates_dir.rglob("*.yml"),
-            *user_templates_dir.rglob("*.json"),
+            *_template_paths(user_templates_dir, "*.yml"),
+            *_template_paths(user_templates_dir, "*.json"),
         ]
         for path in sorted(paths):
             try:
@@ -2419,13 +2526,13 @@ class TemplateService:
         """
         paths: list[tuple[Path, str]] = []
         if self.templates_dir.exists():
-            for p in sorted(self.templates_dir.rglob("*.yml")):
+            for p in sorted(_template_paths(self.templates_dir, "*.yml")):
                 paths.append((p, "builtin"))
         user_dir = self.user_templates_dir
         if user_dir is not None and user_dir.exists():
-            for p in sorted(user_dir.rglob("*.yml")):
+            for p in sorted(_template_paths(user_dir, "*.yml")):
                 paths.append((p, "user"))
-            for p in sorted(user_dir.rglob("*.json")):
+            for p in sorted(_template_paths(user_dir, "*.json")):
                 paths.append((p, "user"))
         return paths
 
@@ -2454,6 +2561,31 @@ class TemplateService:
             # The ``-machine accel=`` repeat check stays save-only (see
             # qemu_options_problem): shipped templates still carry it.
             _validate_qemu_options(yaml_extras.get("qemu_options"), source)
+        ethernet_count = int(payload.get("ethernet", 1))
+        has_wireless_decl = (
+            yaml_extras.get("wireless_endpoints") is not None
+            or payload.get("wireless_endpoint_versions") is not None
+        )
+        if has_wireless_decl and template_type != "qemu":
+            raise TemplateError(
+                f"Wireless endpoints are only supported on qemu templates (got {template_type!r} on {source})."
+            )
+        if yaml_extras.get("wireless_endpoints") is not None:
+            from app.services.wireless import validate_template_endpoints
+
+            try:
+                yaml_extras["wireless_endpoints"] = validate_template_endpoints(
+                    yaml_extras["wireless_endpoints"],
+                    ethernet=ethernet_count,
+                    source=source,
+                )
+            except ValueError as exc:
+                raise TemplateError(str(exc)) from exc
+        wireless_endpoint_versions = _validate_wireless_endpoint_versions(
+            payload.get("wireless_endpoint_versions"),
+            ethernet=ethernet_count,
+            source=source,
+        )
         interface_naming = payload.get("interface_naming")
         if interface_naming is not None:
             interface_naming = _validate_interface_naming(interface_naming, source=source)
@@ -2511,6 +2643,9 @@ class TemplateService:
                 config_backup=config_backup,
                 source=source,
             ),
+            wireless_endpoint_versions=wireless_endpoint_versions,
+            _wireless_source=(self.user_templates_dir if user else self.templates_dir, path)
+            if has_wireless_decl else None,
         )
 
     def _load_standalone_templates(
@@ -2604,27 +2739,16 @@ class TemplateService:
         return templates
 
     def _template_files_fingerprint(self) -> tuple:
-        """Identity of every file template loading reads: both template dirs
-        plus (path, inode, mtime, ctime, size) of each ``*.yml``/``*.json``
-        in them. Any create, edit, rename or delete changes it; writers in
-        this codebase also call :func:`invalidate_template_cache`."""
+        """Fingerprint catalog templates independently of wireless sidecars."""
         entries: list[tuple[str, int, int, int, int]] = []
-        # Same globs as the loaders: builtin *.yml, user *.yml and *.json.
-        for directory, patterns in (
-            (self.templates_dir, ("*.yml",)),
-            (self.user_templates_dir, ("*.yml", "*.json")),
-        ):
-            if directory is None or not directory.exists():
+        for path, _ in self._iter_template_paths():
+            try:
+                stat = path.stat()
+            except OSError:
                 continue
-            for pattern in patterns:
-                for path in directory.rglob(pattern):
-                    try:
-                        stat = path.stat()
-                    except OSError:
-                        continue
-                    entries.append(
-                        (str(path), stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
-                    )
+            entries.append(
+                (str(path), stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
+            )
         return (str(self.templates_dir), str(self.user_templates_dir), tuple(sorted(entries)))
 
     def _load_templates(
@@ -2778,10 +2902,33 @@ class TemplateService:
                         if isinstance(child.get("extras"), dict)
                         else {}
                     )
+                    child_eth = _safe_paired_ethernet_count(child)
                     if child_kind == "qemu":
                         # #698 — skip (and log, via the except below) a child
                         # whose qemu_options QEMU itself would reject.
                         _validate_qemu_options(yaml_extras.get("qemu_options"), source)
+                        if yaml_extras.get("wireless_endpoints") is not None:
+                            from app.services.wireless import validate_template_endpoints
+
+                            yaml_extras["wireless_endpoints"] = validate_template_endpoints(
+                                yaml_extras["wireless_endpoints"],
+                                ethernet=child_eth,
+                                source=source,
+                            )
+                        child_wireless_versions = _validate_wireless_endpoint_versions(
+                            child.get("wireless_endpoint_versions"),
+                            ethernet=child_eth,
+                            source=source,
+                        )
+                    else:
+                        if (
+                            yaml_extras.get("wireless_endpoints") is not None
+                            or child.get("wireless_endpoint_versions") is not None
+                        ):
+                            raise TemplateError(
+                                f"Wireless endpoints are only supported on qemu templates (got {child_kind!r} on {source})."
+                            )
+                        child_wireless_versions = []
                     synthetic.append(
                         TemplateDefinition(
                             key=synthetic_key,
@@ -2793,7 +2940,7 @@ class TemplateService:
                             ),
                             cpu=_safe_paired_child_int(child, "cpu", 1),
                             ram=_safe_paired_child_int(child, "ram", 1024),
-                            ethernet=_safe_paired_ethernet_count(child),
+                            ethernet=child_eth,
                             console_type=child_console_type,
                             second_console=child_second_console,
                             cpulimit=_safe_paired_child_int(child, "cpulimit", 1),
@@ -2805,6 +2952,8 @@ class TemplateService:
                             console_profile=child_profile,
                             config_backup=child_recipe,
                             config_capabilities=child_config,
+                            wireless_endpoint_versions=child_wireless_versions,
+                            _wireless_source=(self.user_templates_dir, path) if child_kind == "qemu" else None,
                         )
                     )
                 except (TemplateError, ValueError, TypeError) as exc:

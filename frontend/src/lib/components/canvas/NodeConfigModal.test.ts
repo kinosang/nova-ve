@@ -1,20 +1,28 @@
 // Copyright (c) 2026 Fahad Yousuf <fahadysf@gmail.com>
 // SPDX-License-Identifier: Apache-2.0
 
+import '@testing-library/jest-dom/vitest';
 import { fireEvent, render, screen, within } from '@testing-library/svelte';
 import { describe, expect, it, vi } from 'vitest';
 import NodeConfigModal from './NodeConfigModal.svelte';
+import { apiGetData, ApiError } from '$lib/api';
+import { labState } from '$lib/stores/labState';
 import type { NodeCatalog, NodeData } from '$lib/types';
 
-vi.mock('$lib/api', () => ({
-  apiRequest: vi.fn().mockResolvedValue({ code: 200, status: 'success', data: { hosts: [] } }),
-}));
+vi.mock('$lib/api', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('$lib/api')>();
+  return {
+    ...actual,
+    apiGetData: vi.fn().mockResolvedValue({ tokens: [], running: false }),
+    apiRequest: vi.fn().mockResolvedValue({ code: 200, status: 'success', data: { hosts: [] } }),
+  };
+});
 
 vi.mock('$lib/services/cluster', async (importOriginal) => {
   const actual = await importOriginal<typeof import('$lib/services/cluster')>();
   return {
     ...actual,
-    fetchPlacementHosts: vi.fn().mockResolvedValue([]),
+    loadPlacementOptions: vi.fn().mockResolvedValue({ hosts: [], cluster_enabled: false, limit: null }),
   };
 });
 
@@ -322,5 +330,116 @@ describe('NodeConfigModal console credentials', () => {
 
     expect(screen.queryByTestId('console-credentials-vnc')).toBeNull();
     expect(screen.queryByTestId('console-credentials-rdp')).toBeNull();
+  });
+});
+
+describe('NodeConfigModal wireless section', () => {
+  it('shows why the QEMU preview cannot run on the selected host', async () => {
+    const message = 'The compute host does not have QEMU with vwifi-ath9k support.';
+    vi.mocked(apiGetData).mockRejectedValueOnce(new ApiError(message, { statusCode: 200, responseCode: 400 }));
+
+    render(NodeConfigModal, {
+      props: { open: true, mode: 'edit', catalog: CATALOG, node: makeNode({ status: 0 }), labPath: 'demo.json' },
+    });
+
+    const details = screen.getByTestId('node-config-section-details');
+    await fireEvent.click(details.querySelector('summary')!);
+    expect(await within(details).findByText(message)).toBeVisible();
+    expect(apiGetData).toHaveBeenLastCalledWith('/labs/demo.json/nodes/5/qemu-preview', { suppressToast: true });
+  });
+
+  it('explains when a node has no wireless endpoints', () => {
+    labState.reset();
+    labState.applySnapshot({
+      nodes: { '5': makeNode({ status: 0 }) },
+      networks: {},
+      topology: [],
+      links: [],
+      wirelessDomains: [],
+      wirelessAvailable: { '5': [] },
+      wirelessStatus: {},
+    });
+
+    render(NodeConfigModal, {
+      props: { open: true, mode: 'edit', catalog: CATALOG, node: makeNode({ status: 0 }), labPath: 'demo.json' },
+    });
+
+    const section = screen.getByTestId('node-config-section-wireless');
+    expect(section).toBeTruthy();
+    expect(within(section).getByTestId('node-wireless-empty')).toHaveTextContent(
+      'No wireless endpoints on this node template.'
+    );
+  });
+
+  it('lists wireless endpoints with domain membership and opens the wireless editor on click', async () => {
+    const node = makeNode({
+      id: 9,
+      name: 'Lab AP',
+      status: 0,
+      interfaces: [{ index: 0, name: 'eth0', network_id: 0, planned_mac: null, port_position: null }],
+    });
+    labState.reset();
+    labState.applySnapshot({
+      nodes: { '9': node },
+      networks: {},
+      topology: [],
+      links: [],
+      wirelessDomains: [
+        {
+          id: 'lab-wlan',
+          name: 'Lab WLAN',
+          mode: 'distance',
+          meters_per_unit: 0.1,
+          members: [{ node_id: 9, endpoint: 'radio0', ssid: 'LabNet' }],
+        },
+      ],
+      wirelessAvailable: {
+        '9': [
+          {
+            id: 'radio0', transport: 'ethernet', role: 'ap', interface_index: 0, frequency: 2412,
+            profile: 'template:lab-radio@1', profile_digest: 'a'.repeat(64), attachment: 'ethernet',
+            receive: 'fixed', inputs: ['ssid'], seed_trigger: 'ssid', required_inputs: [],
+          },
+          {
+            id: 'radio1', transport: 'vwifi-ath9k', role: 'ap',
+            profile: 'builtin:vwifi-ath9k@1', profile_digest: 'b'.repeat(64), attachment: 'vwifi-ath9k',
+            receive: 'guest', inputs: [], seed_trigger: null, required_inputs: [],
+          },
+        ],
+      },
+      wirelessStatus: {
+        '9:radio0': { transport: true, frames: 4, signal_dbm: -46, signal_source: 'vwifi', revision: 3 },
+      },
+    });
+
+    const onOpenWireless = vi.fn();
+    render(NodeConfigModal, {
+      props: {
+        open: true,
+        mode: 'edit',
+        catalog: CATALOG,
+        node,
+        labPath: 'demo.json',
+      },
+      events: {
+        'open-wireless': (event: CustomEvent) => onOpenWireless(event.detail),
+      },
+    });
+
+    const section = screen.getByTestId('node-config-section-wireless');
+    expect(section).toHaveTextContent('radio0');
+    expect(section).toHaveTextContent('ethernet');
+    expect(section).toHaveTextContent('NIC 0');
+    expect(section).toHaveTextContent('2412 MHz');
+    expect(section).toHaveTextContent('Lab WLAN');
+    expect(section).toHaveTextContent('radio1');
+    expect(section).toHaveTextContent('Unassigned');
+    expect(section).toHaveTextContent('template:lab-radio@1');
+    expect(section).toHaveTextContent('builtin:vwifi-ath9k@1');
+    expect(section).toHaveTextContent('Transport ready (4 frames)');
+    expect(section).not.toHaveTextContent('Associated');
+
+    await fireEvent.click(within(section).getByTestId('node-wireless-configure'));
+    expect(onOpenWireless).toHaveBeenCalledWith({ nodeId: 9, endpoint: 'radio0' });
   });
 });

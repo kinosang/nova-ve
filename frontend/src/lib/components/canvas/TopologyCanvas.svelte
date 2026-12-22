@@ -207,6 +207,8 @@
     // implicit-bridge halves) deliver one event per link_id.
     'link-change': LinkChangeEvent;
     'snapshot-needed': void;
+    'open-wireless': { nodeId: number; endpoint?: string };
+    'lock-change': { locked: boolean };
   }>();
 
   const nodeTypes = {
@@ -245,13 +247,29 @@
     // post-write revision so the next write is checked against fresh state.
     versionProvider: () => layoutRevision,
     onApplied: (result) => {
-      const revision = (result as { revision?: unknown } | null)?.revision;
+      const payload = result as {
+        revision?: unknown;
+        data?: { wireless_status?: Record<string, import('$lib/types').WirelessEndpointStatus> };
+      } | null;
+      const revision = payload?.revision;
       if (typeof revision === 'number') layoutRevision = Math.max(layoutRevision ?? revision, revision);
-      if (!canvasDestroyed && $labState.labId === labId) adoptRevision(result);
+      if (!canvasDestroyed && $labState.labId === labId) {
+        adoptRevision(result);
+        const pendingIds = Array.from(layoutDebouncer.pendingPositionIds().nodeIds);
+        labState.setLayoutPending(pendingIds, null);
+        if (payload?.data?.wireless_status) {
+          labState.setWirelessStatus(
+            payload.data.wireless_status,
+            typeof revision === 'number' ? revision : undefined
+          );
+        }
+      }
     },
     onError: (err) => {
       if (canvasDestroyed || $labState.labId !== labId) return;
+      const pendingIds = Array.from(layoutDebouncer.pendingPositionIds().nodeIds);
       if (err instanceof LayoutConflictError) {
+        labState.setLayoutPending(pendingIds, null);
         // The payload requeued; the page re-adopts the server snapshot
         // (keeping our pending positions) and retries the flush with the
         // fresh revision via the 'layout-conflict' handler.
@@ -260,6 +278,7 @@
         return;
       }
       const message = err instanceof Error ? err.message : 'Layout save failed';
+      labState.setLayoutPending(pendingIds, message);
       toastStore.push(message, 'error');
     },
   });
@@ -445,6 +464,7 @@
   let runtimeResnapshotTimer: ReturnType<typeof setTimeout> | null = null;
   /** Unsubscribe handle for the cluster node_runtime event feed. */
   let nodeRuntimeUnsub: (() => void) | null = null;
+  let wirelessUpdateUnsub: (() => void) | null = null;
   $: if (iolExportLabId !== labId) {
     iolExportLabId = labId;
     cancelIolExports();
@@ -1215,15 +1235,32 @@
     void handleNodeAction(action, `node${nodeId}`);
   }
 
+  export function selectNodesById(nodeIds: number[]): void {
+    const targets = new Set(nodeIds.map((id) => `node${id}`));
+    nodesStore.update((current) =>
+      current.map((flowNode) => ({
+        ...flowNode,
+        selected: targets.has(flowNode.id),
+      }))
+    );
+  }
+
   function buildFlowNodes(): Node[] {
     const flowNodes: Node[] = [];
     const connectionPointPositions = buildConnectionPointPositions();
+    const selectedIds = new Set(
+      get(nodesStore)
+        .filter((entry) => entry.selected)
+        .map((entry) => entry.id)
+    );
 
     for (const node of Object.values($labState.nodes)) {
+      const flowId = `node${node.id}`;
       flowNodes.push({
-        id: `node${node.id}`,
+        id: flowId,
         type: 'device',
         position: { x: node.left, y: node.top },
+        ...(selectedIds.has(flowId) ? { selected: true } : {}),
         data: {
           label: node.name,
           status: node.status,
@@ -1411,6 +1448,7 @@
 
   function toggleCanvasLock() {
     canvasLocked = !canvasLocked;
+    dispatch('lock-change', { locked: canvasLocked });
     closeMenu();
     closeAddMenu();
   }
@@ -1524,38 +1562,50 @@
     while (activeNodeDrag) await activeNodeDrag;
   }
 
-  function handleNodeDragStop(event: CustomEvent<{ targetNode: Node | null }>) {
+  function handleNodeDragStop(event: CustomEvent<{ targetNode: Node | null; nodes?: Node[] }>) {
     finishNodeDrag();
-    const movedNode = event.detail.targetNode;
-    if (!movedNode) {
+    const movedNodes =
+      Array.isArray(event.detail.nodes) && event.detail.nodes.length > 0
+        ? event.detail.nodes
+        : event.detail.targetNode
+          ? [event.detail.targetNode]
+          : [];
+    if (movedNodes.length === 0) {
       return;
     }
 
-    const decoded = decodeId(movedNode.id);
-    if (!decoded) {
-      return;
-    }
+    const seen = new Set<string>();
+    let pushedNode = false;
+    for (const movedNode of movedNodes) {
+      if (!movedNode || seen.has(movedNode.id)) continue;
+      seen.add(movedNode.id);
+      const decoded = decodeId(movedNode.id);
+      if (!decoded) continue;
 
-    const left = Math.round(movedNode.position.x);
-    const top = Math.round(movedNode.position.y);
+      const left = Math.round(movedNode.position.x);
+      const top = Math.round(movedNode.position.y);
 
-    // #245 regression guard: never assign THROUGH $labState member paths —
-    // Svelte 5 legacy compilation turns `$store.x.y = v` into
-    // `store.set($store, …)`, and the labState facade has no `.set()`,
-    // which threw `TypeError: e.set is not a function` on every drag stop
-    // and silently killed all layout saves. Positions go through
-    // labState.applyDragStop; the debouncer only fires when adopted.
-    const applied =
-      decoded.type === 'node'
-        ? labState.applyDragStop('node', decoded.id, left, top)
-        : labState.applyDragStop('network', decoded.id, left, top);
-    if (!applied) {
-      return;
+      // #245 regression guard: never assign THROUGH $labState member paths —
+      // Svelte 5 legacy compilation turns `$store.x.y = v` into
+      // `store.set($store, …)`, and the labState facade has no `.set()`,
+      // which threw `TypeError: e.set is not a function` on every drag stop
+      // and silently killed all layout saves. Positions go through
+      // labState.applyDragStop; the debouncer only fires when adopted.
+      const applied =
+        decoded.type === 'node'
+          ? labState.applyDragStop('node', decoded.id, left, top)
+          : labState.applyDragStop('network', decoded.id, left, top);
+      if (!applied) continue;
+
+      if (decoded.type === 'node') {
+        layoutDebouncer.pushNodePosition(decoded.id, left, top);
+        pushedNode = true;
+      } else {
+        layoutDebouncer.pushNetworkPosition(decoded.id, left, top);
+      }
     }
-    if (decoded.type === 'node') {
-      layoutDebouncer.pushNodePosition(decoded.id, left, top);
-    } else {
-      layoutDebouncer.pushNetworkPosition(decoded.id, left, top);
+    if (pushedNode) {
+      labState.setLayoutPending(Array.from(layoutDebouncer.pendingPositionIds().nodeIds), null);
     }
   }
 
@@ -2815,8 +2865,8 @@
       wsClient = client;
       labWsStores = createLabWsStores(client);
       for (const event of [
-        'hello', 'force_resnapshot', 'lab_topology', 'layout_updated', 'node_created',
-        'nodes_created', 'node_updated', 'node_deleted', 'network_created',
+        'hello', 'force_resnapshot', 'lab_topology', 'layout_updated', 'wireless_updated',
+        'node_created', 'nodes_created', 'node_updated', 'node_deleted', 'network_created',
         'network_updated', 'network_deleted', 'network_promoted', 'interface_updated',
         'link_created', 'link_updated', 'link_deleted', 'link_patched', 'topology_updated'
       ]) {
@@ -2851,6 +2901,20 @@
       // server snapshot (node read models), and progress events update the
       // Start All per-device report.
       nodeRuntimeUnsub = labWsStores.onNodeRuntime(handleNodeRuntimeEvent);
+      wirelessUpdateUnsub =
+        labWsStores.onWirelessUpdate?.((event) => {
+          if (canvasDestroyed || ($labState.labId && $labState.labId !== labId)) return;
+          if (event.wireless_domains || event.status) {
+            labState.setWirelessSnapshot({
+              wireless_domains: event.wireless_domains,
+              revision: event.revision,
+              status: event.status,
+            });
+          }
+          if (event.wireless_status) {
+            labState.setWirelessStatus(event.wireless_status, event.revision);
+          }
+        }) ?? null;
       void primeHostNames().then(() => {
         if (canvasDestroyed) return;
         hostNames = snapshotHostNames();
@@ -2880,6 +2944,10 @@
       if (nodeRuntimeUnsub) {
         nodeRuntimeUnsub();
         nodeRuntimeUnsub = null;
+      }
+      if (wirelessUpdateUnsub) {
+        wirelessUpdateUnsub();
+        wirelessUpdateUnsub = null;
       }
       if (wsClient) {
         wsClient.close();
@@ -4017,6 +4085,11 @@
       on:cancel={() => {
         nodeModalOpen = false;
         nodeModalNode = null;
+      }}
+      on:open-wireless={(event) => {
+        nodeModalOpen = false;
+        nodeModalNode = null;
+        dispatch('open-wireless', event.detail);
       }}
       on:submit={handleNodeModalSubmit}
     />

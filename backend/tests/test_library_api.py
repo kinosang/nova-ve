@@ -10,8 +10,10 @@ checksum verify+cache, reference-guarded delete, and template edit
 import asyncio
 import hashlib
 import json
+from io import BytesIO
 from threading import Barrier
 from types import SimpleNamespace
+from zipfile import ZIP_DEFLATED, ZipFile
 
 import pytest
 import pytest_asyncio
@@ -174,21 +176,28 @@ async def test_library_disk_upload_rejects_invalid_destination(client, lib_setti
 
 
 @pytest.mark.asyncio
-async def test_library_disk_upload_rejects_non_admin_before_parsing_form(lib_settings, monkeypatch):
+@pytest.mark.parametrize(("route", "field", "filename", "root"), [
+    ("/api/library/images/qemu", "image", "fixture.qcow2", "IMAGES_DIR"),
+    ("/api/library/templates/upload", "file", "fixture.zip", "USER_TEMPLATES_DIR"),
+])
+async def test_library_upload_rejects_non_admin_before_reading_body(
+    lib_settings, monkeypatch, route, field, filename, root,
+):
     from starlette.requests import Request
 
     from app.dependencies import get_current_user
 
-    def unexpected_form(*args, **kwargs):
-        pytest.fail("The upload body was parsed before administrator authorization.")
+    def unexpected_body(*args, **kwargs):
+        pytest.fail("The upload body was read before administrator authorization.")
 
-    monkeypatch.setattr(Request, "form", unexpected_form)
+    monkeypatch.setattr(Request, "form", unexpected_body)
+    monkeypatch.setattr(Request, "stream", unexpected_body)
     app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(username="user", role="editor")
     try:
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
-            response = await client.post("/api/library/images/qemu", files={"image": ("fixture.qcow2", b"disk")})
+            response = await client.post(route, files={field: (filename, b"fixture")})
         assert response.status_code == 403
-        assert list(lib_settings.IMAGES_DIR.iterdir()) == []
+        assert list(getattr(lib_settings, root).iterdir()) == []
     finally:
         app.dependency_overrides.pop(get_current_user)
 
@@ -828,6 +837,427 @@ async def test_upload_yaml_reads_type_and_key_and_preserves_custom_settings(
     assert (lib_settings.USER_TEMPLATES_DIR / "qemu" / "upload-demo.yml").is_file()
     assert (await client.post("/api/library/templates/upload", files=files)).json()["code"] == 409
     assert _audited(audit_events, "template.create")[0].detail["via"] == "yaml"
+
+
+_GENERIC_MODULE = bytes.fromhex(
+    # One page; buffer() and event(kind, port, length) return zero.
+    "0061736d01000000 010c026000017f60037f7f7f017f 0303020001 050401010101"
+    " 071b03066d656d6f72790200066275666665720000056576656e740001"
+    " 0a0b02040041000b040041000b"
+)
+_GENERIC_PROFILE = {
+    "attachment": "virtio-serial",
+    "transport": "wasm",
+    "receive": "guest",
+    "codec": {"kind": "wasm", "abi": 1, "module": "demo.wasm", "ports": ["frames", "control"]},
+    "roles": {"ap": {"inputs": ["ssid"], "seed": {
+        "renderer": "files", "trigger": "ssid", "files": {"radio.cfg": "radio.in"},
+    }}},
+}
+_BUNDLE_TEMPLATE = (
+    "type: qemu\nname: Generic radio\nethernet: 2\nimage_aliases: ['demo-*']\n"
+    "extras:\n"
+    "  disk_bus: sata\n"
+    "  qemu_version: '99.1'\n"
+    "  nested_virt: false\n"
+    "  uuid: 87654321-1234-4234-8234-123456789abc\n"
+    "  firstmac: '02:00:00:00:00:10'\n"
+    "  wireless_endpoints:\n"
+    "    - {id: radio, profile: 'template:demo@1', role: ap}\n"
+)
+_BUNDLE_UPLOAD = "/api/library/templates/upload"
+_BUNDLE_DELETE = "/api/library/templates/qemu/generic-radio"
+
+
+def _radio_bundle(*, template=_BUNDLE_TEMPLATE, overrides=None, key="generic-radio"):
+    members = {
+        f"{key}.yaml": template,
+        "wireless_profiles/demo@1.json": json.dumps(_GENERIC_PROFILE),
+        "wireless_profiles/demo.wasm": _GENERIC_MODULE,
+        "wireless_profiles/radio.in": "network=${ssid}\n",
+    }
+    for name, data in (overrides or {}).items():
+        if data is None:
+            members.pop(name)
+        else:
+            members[name] = data
+    archive = BytesIO()
+    with ZipFile(archive, "w", compression=ZIP_DEFLATED) as bundle:
+        for name, data in members.items():
+            bundle.writestr(name, data)
+    return {"file": ("upload.zip", archive.getvalue(), "application/zip")}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("attachment", ["virtio-serial", "ethernet"])
+async def test_uploaded_zip_discovers_generic_processor_without_registration(
+    client, lib_settings, audit_events, attachment,
+):
+    from app.services import wireless
+
+    if attachment == "ethernet":
+        template = _BUNDLE_TEMPLATE.replace("role: ap}", "role: ap, interface_index: 1}")
+        profile = {
+            **_GENERIC_PROFILE, "attachment": "ethernet",
+            "codec": {"kind": "wasm", "abi": 1, "module": "demo.wasm"},
+        }
+        files = _radio_bundle(template=template, overrides={
+            "wireless_profiles/demo@1.json": json.dumps(profile),
+        })
+    else:
+        files = _radio_bundle()
+    assert TemplateService().list_templates("qemu") == {}
+    response = (await client.post(_BUNDLE_UPLOAD, files=files)).json()
+    assert response["code"] == 200, response
+    assert response["data"]["id"] == "generic-radio"
+    assert response["data"]["source"] == "user"
+    assert _audited(audit_events, "template.create")[0].detail["via"] == "zip"
+    definition = TemplateService().get_template("qemu", "generic-radio")
+    assert definition.extras["disk_bus"] == "sata"
+    assert definition.extras["qemu_version"] == "99.1"
+    assert definition.extras["nested_virt"] is False
+    assert definition.extras["firstmac"] == "02:00:00:00:00:10"
+    assert definition.extras["uuid"] == "87654321-1234-4234-8234-123456789abc"
+
+    node = {"type": "qemu", "template": "generic-radio", "image": "demo-1", "ethernet": 2}
+    endpoint, = wireless.endpoints(node)
+    assert endpoint["codec"]["sha256"] == hashlib.sha256(_GENERIC_MODULE).hexdigest()
+    assert endpoint["seed"]["files"] == {"radio.cfg": "network=${ssid}\n"}
+    lab = {"id": "sample", "nodes": {"1": node}, "wireless_domains": [
+        {"id": "rf", "name": "Radio", "members": [{"node_id": 1, "endpoint": "radio"}]},
+    ]}
+    member, = wireless.members(lab, 1)
+    assert member["_wasm"] == _GENERIC_MODULE
+    public, = wireless.available_endpoints(lab)["1"]
+    assert (public["id"], public["attachment"], public["transport"]) == ("radio", attachment, "wasm")
+    if attachment == "ethernet":
+        assert public["interface_index"] == 1
+    else:
+        assert "interface_index" not in public
+    assert {"_wasm", "codec", "seed"}.isdisjoint(public)
+    installed = lib_settings.USER_TEMPLATES_DIR / "qemu" / "generic-radio" / "wireless_profiles"
+    assert (installed / "demo.wasm").read_bytes() == _GENERIC_MODULE
+
+
+@pytest.mark.asyncio
+async def test_documented_ethernet_bundle_uploads_and_resolves_second_nic(client):
+    from app.services import wireless
+
+    stream = BytesIO()
+    with ZipFile(stream, "w") as bundle:
+        bundle.writestr("sample-radio.yml", """\
+type: qemu
+name: Sample radio
+image_aliases: [sample-radio]
+cpu: 1
+ram: 1024
+ethernet: 2
+console_type: telnet
+extras:
+  wireless_endpoints:
+    - id: radio0
+      profile: template:sample@1
+      role: ap
+      interface_index: 1
+      frequency: 2437
+""")
+        bundle.writestr("wireless_profiles/sample@1.json", """{
+  "attachment": "ethernet",
+  "transport": "ethernet",
+  "receive": "fixed",
+  "codec": {
+    "kind": "ethernet", "format": "sample", "ethertype": 34997,
+    "header_length": 14, "frequency": {"source": "endpoint"},
+    "check_beacon": true
+  },
+  "roles": {
+    "ap": {"inputs": [], "seed": {"renderer": "none"}},
+    "sta": {"inputs": [], "seed": {"renderer": "none"}}
+  }
+}""")
+    files = {"file": ("sample-radio.zip", stream.getvalue(), "application/zip")}
+    response = (await client.post(_BUNDLE_UPLOAD, files=files)).json()
+    assert response["code"] == 200, response
+    node = {"type": "qemu", "template": "sample-radio", "image": "sample-radio", "ethernet": 2}
+    radio, = wireless.endpoints(node)
+    assert (radio["attachment"], radio["interface_index"], radio["frequency"]) == ("ethernet", 1, 2437)
+    assert radio["codec"]["ethertype"] == 0x88B5
+
+
+@pytest.mark.asyncio
+async def test_qemu_zip_upload_can_omit_wireless_profiles(client, lib_settings):
+    stream = BytesIO()
+    with ZipFile(stream, "w") as bundle:
+        bundle.writestr("generic-radio.yml", "type: qemu\nname: Standalone appliance\n")
+    files = {"file": ("upload.zip", stream.getvalue(), "application/zip")}
+    response = (await client.post(_BUNDLE_UPLOAD, files=files)).json()
+    assert response["code"] == 200, response
+    assert TemplateService().get_template("qemu", "generic-radio").name == "Standalone appliance"
+    assert (await client.delete(_BUNDLE_DELETE)).json()["code"] == 200
+    assert list((lib_settings.USER_TEMPLATES_DIR / "qemu").iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_bundle_upload_validates_and_discovers_assets_used_only_by_an_image_version(client):
+    from app.services import wireless
+
+    template = _BUNDLE_TEMPLATE + (
+        "wireless_endpoint_versions:\n"
+        "  - image_aliases: ['demo-2*']\n"
+        "    wireless_endpoints:\n"
+        "      - {id: alternate, profile: 'template:alternate@1', role: ap}\n"
+    )
+    profile = {**_GENERIC_PROFILE, "default_frequency": 2437}
+    files = _radio_bundle(template=template, overrides={
+        "wireless_profiles/alternate@1.json": json.dumps(profile),
+    })
+    response = (await client.post(_BUNDLE_UPLOAD, files=files)).json()
+    assert response["code"] == 200, response
+    node = {"type": "qemu", "template": "generic-radio", "ethernet": 2}
+
+    for image, endpoint_id in [("demo-1", "radio"), ("demo-2-release", "alternate")]:
+        endpoint, = wireless.endpoints({**node, "image": image})
+        assert endpoint["id"] == endpoint_id
+        if endpoint_id == "alternate":
+            assert endpoint["frequency"] == 2437
+
+
+@pytest.mark.asyncio
+async def test_template_upload_bounds_stream_before_publishing_or_parsing(client, lib_settings):
+    async def content():
+        chunk = b"x" * (1024 * 1024)
+        for _ in range(5):
+            yield chunk
+        pytest.fail("The upload consumed more of the request after reaching its size bound.")
+
+    response = await client.post(
+        _BUNDLE_UPLOAD,
+        headers={"content-type": "multipart/form-data; boundary=template-archive"},
+        content=content(),
+    )
+    assert response.json()["code"] == 413
+    assert list(lib_settings.USER_TEMPLATES_DIR.iterdir()) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("template", "overrides", "error"), [
+    (_BUNDLE_TEMPLATE, {"wireless_profiles/demo@1.json": None}, "declaration"),
+    (_BUNDLE_TEMPLATE, {"wireless_profiles/demo.wasm": None}, "module"),
+    (_BUNDLE_TEMPLATE, {"wireless_profiles/demo.wasm": b"invalid module"}, "module"),
+    (_BUNDLE_TEMPLATE, {"wireless_profiles/radio.in": None}, "seed resource"),
+    (_BUNDLE_TEMPLATE, {"wireless_profiles/unused.cfg": "value=unused\n"}, "unreferenced"),
+    (_BUNDLE_TEMPLATE.replace("demo@1", "demo@2"), {}, "version @1"),
+    (_BUNDLE_TEMPLATE.replace("role: ap}", "role: ap, interface_index: 0}"), {}, "only valid"),
+    (_BUNDLE_TEMPLATE + "    - {id: spare, profile: 'template:demo@1', role: ap}\n", {}, "port"),
+    (_BUNDLE_TEMPLATE + (
+        "wireless_endpoint_versions:\n"
+        "  - image_aliases: ['demo-2*']\n"
+        "    wireless_endpoints:\n"
+        "      - {id: replacement, profile: 'template:missing@1', role: ap}\n"
+    ), {}, "template:missing@1"),
+    ("type: docker\nname: Not QEMU\n", {}, "QEMU"),
+    (_BUNDLE_TEMPLATE + "  qemu_options: '-debugcon stdio'\n", {}, "qemu_options"),
+    (_BUNDLE_TEMPLATE + "  mgmt_access: true\n", {}, "mgmt_access"),
+])
+async def test_invalid_wireless_bundle_leaves_existing_managed_files_unchanged(
+    client, lib_settings, audit_events, template, overrides, error,
+):
+    user_dir = lib_settings.USER_TEMPLATES_DIR
+    qemu = user_dir / "qemu"
+    qemu.mkdir()
+    existing = qemu / "keep.yml"
+    existing.write_bytes(b"type: qemu\nname: Keep\n")
+    response = (await client.post(_BUNDLE_UPLOAD, files=_radio_bundle(template=template, overrides=overrides))).json()
+    assert response["code"] == 422, response
+    assert error.lower() in response["message"].lower(), response
+    assert set(qemu.iterdir()) == {existing}
+    assert existing.read_bytes() == b"type: qemu\nname: Keep\n"
+    assert _audited(audit_events, "template.create") == []
+
+
+@pytest.mark.asyncio
+async def test_bundle_publication_failure_withdraws_resources_and_allows_retry(client, lib_settings, monkeypatch):
+    from app.services import image_library_service
+
+    user_dir = lib_settings.USER_TEMPLATES_DIR
+    qemu = user_dir / "qemu"
+    qemu.mkdir()
+    previous = qemu / "untouched.yml"
+    previous.write_bytes(b"type: qemu\nname: Untouched\n")
+    original_link = image_library_service.os.link
+
+    def unavailable_link(source, target, *args, **kwargs):
+        if target == qemu / "generic-radio.yml":
+            installed = qemu / "generic-radio" / "wireless_profiles"
+            assert (installed / "demo.wasm").read_bytes() == _GENERIC_MODULE
+            assert set(TemplateService().list_templates("qemu")) == {"untouched"}
+            raise PermissionError("publication write denied")
+        return original_link(source, target, *args, **kwargs)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(image_library_service.os, "link", unavailable_link)
+        response = (await client.post(_BUNDLE_UPLOAD, files=_radio_bundle())).json()
+
+    assert response["code"] == 400, response
+    assert set(qemu.iterdir()) == {previous}
+    assert previous.read_bytes() == b"type: qemu\nname: Untouched\n"
+    assert (await client.post(_BUNDLE_UPLOAD, files=_radio_bundle())).json()["code"] == 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replace_target", [False, True])
+async def test_bundle_temp_cleanup_failure_rolls_back_only_its_yaml(
+    client, lib_settings, monkeypatch, replace_target,
+):
+    from pathlib import Path
+
+    from app.services import image_library_service
+
+    qemu = lib_settings.USER_TEMPLATES_DIR / "qemu"
+    target = qemu / "generic-radio.yml"
+    original_link = image_library_service.os.link
+    original_unlink = Path.unlink
+    linked_source = None
+    replacement = b"type: qemu\nname: Operator replacement\n"
+
+    def capture_link(source, destination, *args, **kwargs):
+        nonlocal linked_source
+        original_link(source, destination, *args, **kwargs)
+        if destination == target:
+            linked_source = source
+
+    def fail_temp_unlink(path, *args, **kwargs):
+        nonlocal linked_source
+        if path == linked_source:
+            linked_source = None
+            assert target.stat().st_nlink == 2
+            if replace_target:
+                original_unlink(target)
+                target.write_bytes(replacement)
+            raise PermissionError("temporary link could not be removed")
+        return original_unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(image_library_service.os, "link", capture_link)
+        fault.setattr(Path, "unlink", fail_temp_unlink)
+        response = (await client.post(_BUNDLE_UPLOAD, files=_radio_bundle())).json()
+    assert response["code"] == 400, response
+    if replace_target:
+        assert set(qemu.iterdir()) == {target}
+        assert target.read_bytes() == replacement
+        target.unlink()
+    assert list(qemu.iterdir()) == []
+
+    retry = (await client.post(_BUNDLE_UPLOAD, files=_radio_bundle())).json()
+    assert retry["code"] == 200, retry
+    assert target.stat().st_nlink == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", ["radio.json", "radio.yml"])
+async def test_bundle_asset_directory_is_not_loaded_as_a_template(client, key):
+    files = _radio_bundle(key=key)
+    for _ in range(2):
+        created = (await client.post(_BUNDLE_UPLOAD, files=files)).json()
+        assert created["code"] == 200, created
+        assert list(TemplateService().list_templates("qemu")) == [key]
+        assert (await client.delete(f"/api/library/templates/qemu/{key}")).json()["code"] == 200
+        assert TemplateService().list_templates("qemu") == {}
+
+
+@pytest.mark.asyncio
+async def test_bundle_conflict_preserves_preexisting_attachment_directory(client, lib_settings):
+    qemu = lib_settings.USER_TEMPLATES_DIR / "qemu"
+    existing = qemu / "generic-radio" / "wireless_profiles" / "demo.wasm"
+    existing.parent.mkdir(parents=True)
+    existing.write_bytes(b"operator-managed file")
+    response = (await client.post(_BUNDLE_UPLOAD, files=_radio_bundle())).json()
+    assert response["code"] == 409, response
+    assert existing.read_bytes() == b"operator-managed file"
+    assert set(qemu.iterdir()) == {existing.parent.parent}
+
+
+@pytest.mark.asyncio
+async def test_delete_bundle_cleans_owned_assets_and_allows_same_key_upload(client, lib_settings):
+    files = _radio_bundle()
+    for _ in range(2):
+        assert (await client.post(_BUNDLE_UPLOAD, files=files)).json()["code"] == 200
+        assert (await client.post(_BUNDLE_UPLOAD, files=files)).json()["code"] == 409
+        assert (await client.delete(_BUNDLE_DELETE)).json()["code"] == 200
+        assert list((lib_settings.USER_TEMPLATES_DIR / "qemu").iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_delete_bundle_preserves_unowned_assets_and_blocks_referenced_template(client, lib_settings):
+    assert (await client.post(_BUNDLE_UPLOAD, files=_radio_bundle())).json()["code"] == 200
+    profiles = lib_settings.USER_TEMPLATES_DIR / "qemu" / "generic-radio" / "wireless_profiles"
+    extra = profiles / "operator-note.txt"
+    extra.write_bytes(b"operator data")
+    old_lab = lib_settings.LABS_DIR / "saved.json"
+    old_lab.write_text(json.dumps({
+        "meta": {"name": "Saved lab"},
+        "nodes": {"1": {"id": 1, "name": "Radio", "type": "qemu", "template": "generic-radio"}},
+    }))
+    assert (await client.delete(_BUNDLE_DELETE)).json()["code"] == 409
+    assert (profiles / "demo.wasm").read_bytes() == _GENERIC_MODULE
+
+    old_lab.unlink()
+    assert (await client.delete(_BUNDLE_DELETE)).json()["code"] == 200
+    assert list(profiles.iterdir()) == [extra]
+    assert extra.read_bytes() == b"operator data"
+    assert "generic-radio" not in TemplateService().list_templates("qemu")
+
+
+@pytest.mark.asyncio
+async def test_bundle_delete_hides_staged_assets_and_restores_them_on_failure(client, lib_settings, monkeypatch):
+    from pathlib import Path
+
+    profile = {**_GENERIC_PROFILE, "roles": {"ap": {"inputs": ["ssid"], "seed": {
+        "renderer": "files", "trigger": "ssid",
+        "files": {"radio.json": "radio.json", "reserve.cfg": "reserve.in"},
+    }}}}
+    seed = b'{"type":"qemu","name":"Seed data","network":"${ssid}"}'
+    files = _radio_bundle(overrides={
+        "wireless_profiles/demo@1.json": json.dumps(profile),
+        "wireless_profiles/radio.in": None,
+        "wireless_profiles/radio.json": seed,
+        "wireless_profiles/reserve.in": "network=${ssid}\n",
+    })
+    assert (await client.post(_BUNDLE_UPLOAD, files=files)).json()["code"] == 200
+    qemu = lib_settings.USER_TEMPLATES_DIR / "qemu"
+    profiles = qemu / "generic-radio" / "wireless_profiles"
+    template_yaml = (qemu / "generic-radio.yml").read_bytes()
+    original_rename = Path.rename
+
+    def unavailable_asset(path, target):
+        if path == profiles / "reserve.in":
+            assert not (profiles / "radio.json").exists()
+            assert TemplateService().list_templates("qemu") == {}
+            raise PermissionError("resource is busy")
+        return original_rename(path, target)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(Path, "rename", unavailable_asset)
+        response = (await client.delete(_BUNDLE_DELETE)).json()
+    assert response["code"] == 400, response
+    assert (qemu / "generic-radio.yml").read_bytes() == template_yaml
+    assert (profiles / "demo.wasm").read_bytes() == _GENERIC_MODULE
+    assert (profiles / "radio.json").read_bytes() == seed
+    assert (await client.delete(_BUNDLE_DELETE)).json()["code"] == 200
+    assert list(qemu.iterdir()) == []
+    assert (await client.post(_BUNDLE_UPLOAD, files=files)).json()["code"] == 200
+
+
+@pytest.mark.asyncio
+async def test_delete_single_yaml_does_not_clean_operator_managed_directory(client, lib_settings):
+    qemu = lib_settings.USER_TEMPLATES_DIR / "qemu"
+    manual = qemu / "generic-radio" / "wireless_profiles" / "operator-note.txt"
+    manual.parent.mkdir(parents=True)
+    manual.write_bytes(b"operator data")
+    files = {"file": ("generic-radio.yml", b"type: qemu\nname: Manually managed\n")}
+    assert (await client.post(_BUNDLE_UPLOAD, files=files)).json()["code"] == 200
+    assert (await client.delete(_BUNDLE_DELETE)).json()["code"] == 200
+    assert manual.read_bytes() == b"operator data"
 
 
 @pytest.mark.parametrize(

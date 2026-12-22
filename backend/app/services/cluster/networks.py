@@ -249,9 +249,9 @@ def _bridge_for(network: dict[str, Any], owner_lab: str, owner_network: int) -> 
 def _linked_guest_hosts(lab_ids: list[tuple[str, int]], paths: dict[str, str]) -> set[str]:
     """Hosts running a node that the lab files link to the network.
 
-    This covers what a placement's network list can miss: nodes started
-    without placement, running here behind a stopped placement, or adopted
-    from a host's inventory.
+    This covers nodes started without placement, running here behind a stopped
+    placement, or adopted from a host's inventory. Reserved and unknown guests
+    use the memberships recorded by ``_members``; new links may await preflight.
     """
     runtime = NodeRuntimeService()
     found: set[str] = set()
@@ -265,7 +265,8 @@ def _linked_guest_hosts(lab_ids: list[tuple[str, int]], paths: dict[str, str]) -
                 continue
             entry = cluster_registry.get(lab_id, int(node_id))
             if entry and entry["state"] in ACTIVE_STATES:
-                found.add(entry["host_id"])
+                if entry["state"] == "running":
+                    found.add(entry["host_id"])
             elif cluster_registry.remote(lab_id, int(node_id)) is None and runtime.is_node_running(
                 lab_id, int(node_id)
             ):

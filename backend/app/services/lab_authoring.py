@@ -326,6 +326,39 @@ def build_clone(
         if link.get("control"):
             stripped.append(f"links.{link.get('id', index)}.control")
         data["links"].append(copied)
+
+    if "wireless_domains" in source and source["wireless_domains"] is not None:
+        from app.services import wireless
+
+        cloned_domains = copy.deepcopy(source["wireless_domains"])
+        if isinstance(cloned_domains, list):
+            for domain in cloned_domains:
+                if not isinstance(domain, dict):
+                    continue
+                domain_id = str(domain.get("id") or "")
+                members = domain.get("members", [])
+                if not isinstance(members, list):
+                    continue
+                for member in members:
+                    if not isinstance(member, dict):
+                        continue
+                    had_psk = member.pop("psk", None) is not None
+                    had_saved = member.pop("psk_saved", None) is True
+                    member.pop("clear_psk", None)
+                    if had_psk:
+                        stripped.append(
+                            f"wireless_domains.{domain_id}.{member.get('node_id')}.{member.get('endpoint')}.psk"
+                        )
+                    if had_saved:
+                        stripped.append(
+                            f"wireless_domains.{domain_id}.{member.get('node_id')}.{member.get('endpoint')}.psk_saved"
+                        )
+        try:
+            data["wireless_domains"] = wireless.validate_domains(
+                data, cloned_domains, previous_domains=source["wireless_domains"],
+            )
+        except ValueError as exc:
+            raise AuthoringError(422, "unreadable_lab", f"Invalid wireless_domains: {exc}") from exc
     return data, stripped
 
 

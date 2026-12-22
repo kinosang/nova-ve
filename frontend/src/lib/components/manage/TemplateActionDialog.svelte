@@ -13,10 +13,14 @@
   const dispatch = createEventDispatcher<{
     create: LibraryTemplateCreate;
     upload: File;
+    filechange: void;
     remove: LibraryTemplate;
     close: void;
   }>();
   const control = 'mt-1 block w-full rounded-lg border border-gray-700 bg-gray-950 px-3 py-2 text-sm text-gray-100 focus:border-blue-500 focus:outline-none disabled:opacity-60';
+  const templateExtensions = ['.yml', '.yaml', '.zip'];
+  const maxYamlBytes = 256 * 1024;
+  const maxZipBytes = 4 * 1024 * 1024;
 
   let type: LibraryTemplateType = 'qemu';
   let key = '';
@@ -30,11 +34,12 @@
   $: confirmLabel = action.kind === 'create'
     ? 'Create template'
     : action.kind === 'upload'
-      ? 'Upload YAML'
+      ? 'Upload template'
       : revert ? 'Revert override' : 'Delete template';
+  $: fileProblem = validateFile(file);
   $: valid = action.kind === 'create'
     ? /^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/.test(key.trim()) && Boolean(name.trim())
-    : action.kind !== 'upload' || Boolean(file);
+    : action.kind !== 'upload' || (Boolean(file) && !fileProblem);
 
   onMount(() => {
     const opener = document.activeElement;
@@ -60,6 +65,19 @@
       event.preventDefault();
       (event.shiftKey ? last : first)?.focus();
     }
+  }
+
+  function validateFile(selected: File | undefined): string {
+    if (!selected) return '';
+    const filename = selected.name.toLowerCase();
+    if (!templateExtensions.some((extension) => filename.endsWith(extension))) {
+      return 'Choose a file ending in .yml, .yaml, or .zip.';
+    }
+    if (!selected.size) return 'Choose a non-empty template file.';
+    if (filename.endsWith('.zip')) {
+      return selected.size > maxZipBytes ? 'Choose a ZIP bundle of 4 MiB or less.' : '';
+    }
+    return selected.size > maxYamlBytes ? 'Choose a YAML file of 256 KiB or less.' : '';
   }
 
   function submit() {
@@ -144,26 +162,34 @@
           </p>
         {:else if action.kind === 'upload'}
           <label class="block">
-            Template YAML file
+            Template file
             <input
               class={control}
               type="file"
-              accept=".yml,.yaml"
-              aria-describedby="template-upload-help"
+              accept={templateExtensions.join(',')}
+              aria-describedby={fileProblem ? 'template-upload-help template-upload-problem' : 'template-upload-help'}
+              aria-invalid={Boolean(fileProblem)}
               disabled={busy}
-              on:change={(event) => (file = event.currentTarget.files?.[0])}
+              on:change={(event) => {
+                file = event.currentTarget.files?.[0];
+                dispatch('filechange');
+              }}
             />
           </label>
           <p id="template-upload-help" class="text-gray-400">
-            Choose a .yml or .yaml file with a template definition. The filename sets the template key.
+            YAML: up to 256 KiB. ZIP bundle: up to 4 MiB. The YAML filename sets the template key.
           </p>
         {:else if revert}
           <p>Remove the saved override and restore the shipped template settings.</p>
         {:else}
           <p>Remove this custom template from the library.</p>
         {/if}
-        {#if error}
-          <p class="rounded-lg border border-red-800 bg-red-950/60 px-3 py-2 text-red-200" role="alert">{error}</p>
+        {#if fileProblem || error}
+          <p
+            id={fileProblem ? 'template-upload-problem' : undefined}
+            class="rounded-lg border border-red-800 bg-red-950/60 px-3 py-2 text-red-200"
+            role="alert"
+          >{fileProblem || error}</p>
         {/if}
       </div>
       <div class="flex justify-end gap-2 border-t border-gray-800 px-5 py-3">

@@ -204,10 +204,24 @@ class RemoteAgent:
         """Send the files the host lacks; returns how many were transferred."""
         if not entries:
             return 0
-        wanted = self._request(
+        response = self._request(
             "POST", "/artifacts/check", json={"entries": entries}, timeout=900
-        ).json()["missing"]
-        total, sent = sum(int(entry.get("size") or 0) for entry in wanted), 0
+        ).json()
+        missing = response.get("missing") if isinstance(response, dict) else None
+        if not isinstance(missing, list):
+            raise ClusterError("transfer_failed", "The compute agent returned an invalid artifact list.")
+        if any(entry.get("immutable") is True for entry in entries) and response.get("immutable") is not True:
+            raise ClusterError("wireless_protocol_unsupported", "The compute agent must support immutable artifacts.")
+        offered = {(entry["root"], entry["path"]): entry for entry in entries}
+        wanted = []
+        for entry in missing:
+            if not isinstance(entry, dict) or not all(isinstance(entry.get(k), str) for k in ("root", "path")):
+                raise ClusterError("transfer_failed", "The compute agent returned an invalid artifact entry.")
+            original = offered.pop((entry["root"], entry["path"]), None)
+            if original is None or original != entry:
+                raise ClusterError("transfer_failed", "The compute agent requested an unlisted artifact.")
+            wanted.append(original)
+        total, sent = sum(entry["size"] for entry in wanted), 0
 
         def report(count: int) -> None:
             nonlocal sent
@@ -216,11 +230,14 @@ class RemoteAgent:
                 progress(min(sent, total), total)
 
         for entry in wanted:
-            path = artifacts.safe_path(entry["root"], entry["path"])
-            with path.open("rb") as handle:
+            root, path = entry["root"], entry["path"]
+            params = {"path": path, "sha256": entry["sha256"]}
+            immutable = entry.get("immutable") is True
+            if immutable:
+                params["immutable"] = "true"
+            with artifacts.open_artifact(root, path, allow_media_alias=not immutable) as handle:
                 self._request(
-                    "PUT", f"/artifacts/{entry['root']}",
-                    params={"path": entry["path"], "sha256": entry["sha256"]},
+                    "PUT", f"/artifacts/{root}", params=params,
                     content=_counted(handle, report), timeout=900,
                 )
         return len(wanted)

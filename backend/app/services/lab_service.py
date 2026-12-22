@@ -175,6 +175,7 @@ def _empty_lab_json(lab_id: str, meta: dict) -> dict:
         "nodes": {},
         "networks": {},
         "links": [],
+        "wireless_domains": [],
         "defaults": {"link_style": "orthogonal"},
         "textobjects": [],
         "lineobjects": [],
@@ -831,8 +832,11 @@ def _cleanup_lab_runtime(data: dict, filename: str) -> None:
 
 def _cleanup_and_unlink_lab(filename: str, data: dict) -> None:
     """Clean up the lab while the caller holds its non-reentrant lock."""
+    from app.services import wireless
+
     assert_no_external_members_for_scope(filename)
     _cleanup_lab_runtime(data, filename)
+    wireless.cleanup_lab_runtime(data)
     _lab_file_path(filename).unlink(missing_ok=True)
     _remove_assistant_stores(filename)
 
@@ -1267,6 +1271,10 @@ class LabService:
             data["links"] = _legacy_topology_to_links(data)
 
         cleaned = _strip_legacy_fields(data)
+        if isinstance(cleaned.get("wireless_domains"), list):
+            from app.services import wireless
+
+            cleaned["wireless_domains"] = wireless.sanitize_domains(cleaned["wireless_domains"])
         cleaned.setdefault("schema", SCHEMA_VERSION)
         cleaned.setdefault("links", [])
         cleaned.setdefault("viewport", {"x": 0, "y": 0, "zoom": 1.0})

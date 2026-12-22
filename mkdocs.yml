@@ -85,6 +85,7 @@ nav:
       - Creating your first lab: user-guides/first-lab.md
       - Adding nodes: user-guides/adding-nodes.md
       - Connecting nodes: user-guides/connecting-nodes.md
+      - Wireless domains: user-guides/wireless.md
       - Console access: user-guides/console-access.md
       - Console snippets: user-guides/console-snippets.md
       - The lab canvas: user-guides/canvas.md

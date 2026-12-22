@@ -16,6 +16,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 INSTALLER = ROOT / "deploy" / "scripts" / "install-agent.sh"
+BUILTIN_PROFILE = Path("backend/wireless_profiles/vwifi-ath9k@1.json")
 HOST_ID = "5e092968-d9ae-4a11-814e-03910bae0f9d"
 CREDENTIALS = ("config.json", "agent.key", "agent.crt", "ca.crt")
 
@@ -106,7 +107,7 @@ class Host:
         self.script.write_text(script)
         for name in (
             "deploy/nova-ve-sudoers", "deploy/nova-ve-net.py",
-            "deploy/templates/nova-ve-agent.service.tpl",
+            "deploy/templates/nova-ve-agent.service.tpl", BUILTIN_PROFILE,
         ):
             (self.release / name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(ROOT / name, self.release / name)
@@ -114,6 +115,7 @@ class Host:
             ("backend/app/cluster_agent.py", "RELEASE = 'new'\n"),
             ("backend/requirements.txt", ""),
             ("backend/templates/example.yml", ""),
+            ("backend/wireless_profiles/operator@1.json", (ROOT / BUILTIN_PROFILE).read_text()),
         ):
             (self.release / name).parent.mkdir(parents=True, exist_ok=True)
             (self.release / name).write_text(content)
@@ -133,6 +135,8 @@ class Host:
         (self.data / "runtime/pids.json").write_text('{"node": 42}')
         (self.app / "backend/app").mkdir(parents=True)
         (self.app / "backend/app/stale.py").write_text("old release\n")
+        (self.app / "backend/wireless_profiles").mkdir()
+        (self.app / "backend/wireless_profiles/obsolete@1.json").write_text("{}")
         return self
 
     def run(self, *args: str, stdin: str = "", **env: str):
@@ -304,6 +308,10 @@ def test_upgrade_replaces_code_and_preserves_enrollment_and_runtime(host):
     assert host.snapshot(*kept) == before
     assert (host.app / "backend/app/cluster_agent.py").read_text() == "RELEASE = 'new'\n"
     assert not (host.app / "backend/app/stale.py").exists()
+    assert (host.app / BUILTIN_PROFILE).read_bytes() == (ROOT / BUILTIN_PROFILE).read_bytes()
+    profiles = host.app / BUILTIN_PROFILE.parent
+    assert not (profiles / "obsolete@1.json").exists()
+    assert not (profiles / "operator@1.json").exists()
     unit = (host.units / "nova-ve-agent.service").read_text()
     assert "User=labsvc\n" in unit and "KillMode=process" in unit
     assert "labsvc ALL=" in (host.root / "etc/sudoers.d/nova-ve").read_text()
@@ -368,13 +376,26 @@ def test_install_makes_code_and_venv_readable_under_a_restrictive_umask(host):
         os.umask(previous)
 
     assert result.returncode == 0, result.stderr
-    for tree in (host.app / "backend/app", host.app / "deploy", host.app / "backend/.venv"):
+    for tree in (host.app / "backend/app", host.app / "backend/wireless_profiles",
+                 host.app / "deploy", host.app / "backend/.venv"):
         for path in [tree, *tree.rglob("*")]:
             mode = path.stat().st_mode
             assert mode & 0o044 == 0o044, f"{path} is not world-readable"
             assert mode & 0o022 == 0, f"{path} is group- or world-writable"
             if path.is_dir():
                 assert mode & 0o011 == 0o011, f"{path} is not searchable"
+
+
+def test_upgrade_refuses_a_release_without_the_builtin_wireless_profile(host):
+    host.enrolled()
+    (host.release / BUILTIN_PROFILE).unlink()
+    before = host.snapshot()
+
+    result = host.run("--upgrade")
+
+    assert result.returncode == 1
+    assert BUILTIN_PROFILE.as_posix() in result.stderr
+    assert host.snapshot() == before
 
 
 def test_fresh_enrollment_still_requires_a_token(host):
@@ -391,6 +412,10 @@ def test_fresh_enrollment_passes_the_token_only_on_standard_input(host):
 
     assert result.returncode == 0, result.stderr
     assert (host.log.parent / "commands.log.stdin").read_text() == "id.secret\n"
+    assert (host.app / BUILTIN_PROFILE).read_bytes() == (ROOT / BUILTIN_PROFILE).read_bytes()
+    assert not (host.app / BUILTIN_PROFILE.parent / "operator@1.json").exists()
+    assert not (host.root / "opt/nova-ve/bin/vwifi-medium").exists()
+    assert not (host.root / "opt/nova-ve/qemu/vwifi").exists()
     assert "id.secret" not in host.log.read_text()
     commands = host.commands()
     [enroll] = [c for c in commands if c.startswith("systemd-run")]

@@ -378,31 +378,70 @@ describe('Images & Templates library page (#264, live)', () => {
     expect(apiRequest.mock.calls.filter(([path]) => path === '/library/images')).toHaveLength(2);
   });
 
-  it('uploads a YAML file as multipart and keeps the file selected after a validation error', async () => {
+  it.each([
+    ['example.yaml', 'application/yaml', 'type: qemu\nname: Example\n'],
+    ['example.ZIP', '', 'template bundle bytes'],
+  ])('uploads %s as multipart and keeps the selected file available for retry', async (name, type, content) => {
+    const templates = [...TEMPLATES];
+    mockApi(templates);
     const readApi = apiRequest.getMockImplementation()!;
-    const upload = vi.fn()
-      .mockRejectedValueOnce(new Error('YAML must define a template type.'))
-      .mockResolvedValueOnce({ code: 200, data: {} });
-    apiRequest.mockImplementation((path, options) =>
-      path === '/library/templates/upload' ? upload(options.body) : readApi(path, options)
-    );
+    const payloads: FormData[] = [];
+    apiRequest.mockImplementation(async (path, options) => {
+      if (path === '/library/templates/upload' && options?.method === 'POST') {
+        payloads.push(options.body);
+        if (payloads.length === 1) throw new Error('Upload timed out. Try again.');
+        templates.push({ ...TEMPLATES[1], name: 'Example', key: 'example' });
+      }
+      return readApi(path, options);
+    });
 
     render(LibraryPage);
     await screen.findByTestId('template-card-veos');
-    await fireEvent.click(screen.getByRole('button', { name: 'Upload YAML' }));
-    const dialog = within(screen.getByRole('dialog', { name: 'Upload YAML' }));
-    const confirm = dialog.getByRole('button', { name: 'Upload YAML' });
+    await fireEvent.click(screen.getByRole('button', { name: 'Upload template' }));
+    const dialog = within(screen.getByRole('dialog', { name: 'Upload template' }));
+    const confirm = dialog.getByRole('button', { name: 'Upload template' });
     expect(confirm).toBeDisabled();
-    const file = new File(['type: qemu\nname: Example\n'], 'example.yaml', { type: 'application/yaml' });
-    await fireEvent.change(dialog.getByLabelText('Template YAML file'), { target: { files: [file] } });
+    const file = new File([content], name, { type });
+    await fireEvent.change(dialog.getByLabelText('Template file'), { target: { files: [file] } });
     await fireEvent.click(confirm);
 
-    expect(await dialog.findByRole('alert')).toHaveTextContent('YAML must define a template type.');
-    expect((upload.mock.calls[0][0] as FormData).get('file')).toBe(file);
+    expect(await dialog.findByRole('alert')).toHaveTextContent('Upload timed out. Try again.');
+    expect(payloads[0].get('file')).toBe(file);
     expect(confirm).toBeEnabled();
     await fireEvent.click(confirm);
-    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
-    expect((upload.mock.calls[1][0] as FormData).get('file')).toBe(file);
+
+    expect(await screen.findByTestId('template-card-example')).toHaveTextContent('Example');
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(payloads[1].get('file')).toBe(file);
+  });
+
+  it.each([
+    ['empty.yaml', 0, 'non-empty'],
+    ['example.txt', 1, '.yml, .yaml, or .zip'],
+    ['example.yml', 256 * 1024 + 1, '256 KiB'],
+    ['example.zip', 4 * 1024 * 1024 + 1, '4 MiB'],
+  ] as const)('blocks an invalid %s (%i bytes) before sending it', async (name, size, problem) => {
+    render(LibraryPage);
+    await screen.findByTestId('template-card-veos');
+    await fireEvent.click(screen.getByRole('button', { name: 'Upload template' }));
+    const dialog = within(screen.getByRole('dialog', { name: 'Upload template' }));
+    const input = dialog.getByLabelText('Template file');
+    const confirm = dialog.getByRole('button', { name: 'Upload template' });
+
+    await fireEvent.change(input, { target: { files: [new File([new Uint8Array(size)], name)] } });
+
+    expect(dialog.getByRole('alert')).toHaveTextContent(problem);
+    expect(input).toHaveAttribute('aria-invalid', 'true');
+    expect(confirm).toBeDisabled();
+    await fireEvent.click(confirm);
+    expect(apiRequest.mock.calls.some(([path]) => path === '/library/templates/upload')).toBe(false);
+
+    const validName = name.endsWith('.zip') ? name : 'example.yaml';
+    const limit = validName.endsWith('.zip') ? 4 * 1024 * 1024 : 256 * 1024;
+    await fireEvent.change(input, { target: { files: [new File([new Uint8Array(limit)], validName)] } });
+
+    expect(dialog.queryByRole('alert')).not.toBeInTheDocument();
+    expect(confirm).toBeEnabled();
   });
 
   it('confirms removal of custom templates and respects a blocking lab reference', async () => {

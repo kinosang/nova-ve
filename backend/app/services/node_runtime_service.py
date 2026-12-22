@@ -42,7 +42,7 @@ import subprocess
 import sys
 import threading
 import time
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Coroutine, Iterator, Optional
@@ -825,7 +825,7 @@ def _platform_desktop_kind(node: dict[str, Any]) -> str | None:
 
 def _qemu_accel() -> str:
     """Host acceleration selector: kvm when /dev/kvm exists, else tcg."""
-    return "kvm" if Path("/dev/kvm").exists() else "tcg"
+    return "kvm" if qemu_versions.KVM_DEVICE.exists() else "tcg"
 
 
 # Console port ranges (#276): settings key plus the documented default, per
@@ -962,6 +962,10 @@ def local_execution() -> Iterator[None]:
 
 
 class NodeRuntimeError(Exception):
+    pass
+
+
+class VwifiUnavailableError(NodeRuntimeError):
     pass
 
 
@@ -1316,7 +1320,13 @@ class NodeRuntimeService:
         cluster.update((lab_id, int(node_id)), **changes)
 
     def start_node(
-        self, lab_data: dict[str, Any], node_id: int, *, quota: Any | None = None,
+        self,
+        lab_data: dict[str, Any],
+        node_id: int,
+        *,
+        quota: Any | None = None,
+        wireless_secrets: dict[str, str] | None = None,
+        wireless_preflight: Callable[[list[dict[str, Any]]], None] | None = None,
     ) -> dict[str, Any]:
         lab_id = self._lab_id(lab_data)
         if self._routed(lab_data, node_id) is not None:
@@ -1324,7 +1334,10 @@ class NodeRuntimeService:
                 "This node belongs to another compute host; start it through cluster placement."
             )
         with self._node_lifecycle_lock(lab_id, node_id), self._reserve_console_ports():
-            return self._start_node(lab_data, lab_id, node_id, quota=quota)
+            return self._start_node(
+                lab_data, lab_id, node_id, quota=quota, wireless_secrets=wireless_secrets,
+                wireless_preflight=wireless_preflight,
+            )
 
     @contextmanager
     def _reserve_console_ports(self):
@@ -1342,7 +1355,14 @@ class NodeRuntimeService:
             del self._console_port_scope.ports
 
     def _start_node(
-        self, lab_data: dict[str, Any], lab_id: str, node_id: int, *, quota: Any | None = None,
+        self,
+        lab_data: dict[str, Any],
+        lab_id: str,
+        node_id: int,
+        *,
+        quota: Any | None = None,
+        wireless_secrets: dict[str, str] | None = None,
+        wireless_preflight: Callable[[list[dict[str, Any]]], None] | None = None,
     ) -> dict[str, Any]:
         node = self._node_data(lab_data, node_id)
         key = self._key(lab_id, node_id)
@@ -1385,7 +1405,13 @@ class NodeRuntimeService:
 
         iol_record = None
         if node.get("type") == "qemu":
-            runtime = self._start_qemu_node(lab_data, node)
+            if wireless_preflight is None:
+                runtime = self._start_qemu_node(lab_data, node, wireless_secrets=wireless_secrets)
+            else:
+                runtime = self._start_qemu_node(
+                    lab_data, node, wireless_secrets=wireless_secrets,
+                    wireless_preflight=wireless_preflight,
+                )
         elif node.get("type") == "docker":
             if _mgmt_access_enabled(node):
                 with self._mgmt_address_lock(lab_id, node_id):
@@ -1410,6 +1436,19 @@ class NodeRuntimeService:
         try:
             self._persist_runtime(runtime)
         except Exception:
+            if node.get("type") == "qemu":
+                if runtime.get("pid"):
+                    try:
+                        os.killpg(int(runtime["pid"]), signal.SIGTERM)
+                    except (ProcessLookupError, PermissionError):
+                        pass
+                    self._unregister_pid(runtime.get("pid"))
+                for tap in runtime.get("tap_names", []) or []:
+                    host_net.try_link_del(tap)
+                self._stop_port_forward_proxies(runtime, console_pids=set())
+                self._leave_wireless_runtime(runtime)
+                with self._lock:
+                    self._registry.pop(key, None)
             if iol_record is not None:
                 if self._rollback_iol_start(iol_record):
                     self._restore_iol_runtime(lab_id, node_id, saved, persisted=True)
@@ -2089,6 +2128,7 @@ class NodeRuntimeService:
         if runtime and not confirm_stopped:
             runtime = self._runtime_record(lab_id, node_id, require_valid=True)
         if not runtime:
+            self._leave_wireless_node(lab_id, node_id)
             if confirm_stopped:
                 if (self._work_dir(lab_id, node_id) / "dynamips.json").exists():
                     raise NodeRuntimeError("The Dynamips node has no verified runtime record. Resolve its hypervisor state before retrying.")
@@ -2544,6 +2584,7 @@ class NodeRuntimeService:
             if is_docker or not isinstance(node, dict):
                 self.remove_docker_volumes(lab_id, node_id, required=is_docker)
 
+            self._cleanup_wireless_node(lab_id, node_id)
             summary = self._wipe_local_work_dir(self._work_dir(lab_id, node_id), purge=purge)
         self._note_local_change(lab_id, node_id, wiped=True)
         return summary
@@ -3126,6 +3167,15 @@ class NodeRuntimeService:
                         "heartbeat: ws publish failed for lab=%s node=%s", lab_id, node_id
                     )
 
+        wifi_domain = cls._load_wifi_domain()
+        if wifi_domain is not None:
+            try:
+                await asyncio.get_running_loop().run_in_executor(
+                    None, wifi_domain.recover_active_domains, labs_dir
+                )
+            except Exception:
+                _logger.exception("heartbeat: wireless domain recovery failed")
+
     # ------------------------------------------------------------------
     # Issue #225 — orphan-process reconciliation
     # ------------------------------------------------------------------
@@ -3157,6 +3207,7 @@ class NodeRuntimeService:
             return stats
 
         known: dict[str, dict[int, dict]] = {}
+        known_labs: dict[str, dict[str, Any]] = {}
         for lab_file in iter_lab_json_files(labs_dir):
             try:
                 raw = json.loads(lab_file.read_text())
@@ -3165,6 +3216,7 @@ class NodeRuntimeService:
             lab_id = str(raw.get("id", "")).strip()
             if not lab_id:
                 continue
+            known_labs[lab_id] = raw
             nodes = raw.get("nodes")
             if not isinstance(nodes, dict):
                 continue
@@ -3180,11 +3232,13 @@ class NodeRuntimeService:
                     continue
                 known[lab_id][nid] = node
 
-        if not any(known.values()):
-            return stats
-
         instance = cls()
         instance._load_registry()
+
+        if not any(known.values()):
+            cls._recover_wireless_domains(known_labs)
+            return stats
+
         with cls._lock:
             registered = {key for key in cls._registry.keys()}
 
@@ -3270,6 +3324,7 @@ class NodeRuntimeService:
                 _logger.exception("reconcile: unexpected error inspecting pid")
                 continue
 
+        cls._recover_wireless_domains(known_labs)
         return stats
 
     @staticmethod
@@ -3846,19 +3901,26 @@ class NodeRuntimeService:
         lab_id, node_id = runtime["lab_id"], runtime["node_id"]
         key = cls._key(lab_id, node_id)
         state_path = settings.TMP_DIR / "node-runtime" / f"{lab_id}-{node_id}.json"
-        with cls._lock:
-            if (
-                cls._registry.get(key) is not runtime
-                or runtime.get("lab_cleanup_pending")
-                or runtime.get("kind") in {"dynamips", "iol"}
-            ):
-                return
-            try:
-                state_path.unlink(missing_ok=True)
-            except OSError:
-                return
-            cls._registry.pop(key, None)
-            cls._observed_inactive.discard(key)
+        with ExitStack() as locked:
+            if runtime.get("wireless"):
+                try:
+                    locked.enter_context(runtime_mutex.acquire_node_sync(lab_id, node_id, timeout=0))
+                except RuntimeMutexContention:
+                    return
+            with cls._lock:
+                if (
+                    cls._registry.get(key) is not runtime
+                    or runtime.get("lab_cleanup_pending")
+                    or runtime.get("kind") in {"dynamips", "iol"}
+                ):
+                    return
+                try:
+                    state_path.unlink(missing_ok=True)
+                except OSError:
+                    return
+                cls._registry.pop(key, None)
+                cls._observed_inactive.discard(key)
+            cls._leave_wireless_runtime(runtime)
 
     def _read_runtime_record(self, state_path: Path, *, require_valid: bool = False) -> dict[str, Any] | None:
         try:
@@ -4010,15 +4072,15 @@ class NodeRuntimeService:
         return ",scsi=off" if (parsed_major is not None and parsed_major < 5) else ""
 
     @staticmethod
-    def _qemu_nic_device_count(node: dict[str, Any], mgmt_index: int | None) -> int:
-        """How many NIC ``-device`` arguments the QEMU command emits.
-
-        Each declared ethernet emits exactly one — a management NIC inside the range
-        replaces the regular device at its index — and a management NIC declared beyond
-        the ethernets adds one more.
-        """
+    def _qemu_nic_device_count(
+        node: dict[str, Any],
+        mgmt_index: int | None,
+        wireless_members: list[dict[str, Any]] | None = None,
+    ) -> int:
         ethernet_count = int(node.get("ethernet", 0) or 0)
-        return ethernet_count + (1 if mgmt_index is not None and mgmt_index >= ethernet_count else 0)
+        dedicated_mgmt = mgmt_index is not None and mgmt_index >= ethernet_count
+        pci_radios = sum(member["attachment"] == "vwifi-ath9k" for member in wireless_members or ())
+        return ethernet_count + dedicated_mgmt + pci_radios
 
     @staticmethod
     def _qemu_ahci0_device(machine: str, nic_count: int) -> str:
@@ -4343,6 +4405,10 @@ class NodeRuntimeService:
         isos: list[Path] | None = None,
         boot_spec: QemuDiskSpec | None = None,
         disks_from_layout: bool = False,
+        wireless_members: list[dict[str, Any]] | None = None,
+        wireless_dir: Path | None = None,
+        wireless_macs: dict[str, str] | None = None,
+        machine_config: tuple[str, int, bool] | None = None,
     ) -> list[str]:
         """Assemble the base QEMU argv (before user extra-args merge).
 
@@ -4356,8 +4422,9 @@ class NodeRuntimeService:
         layout's bootindex holder. Legacy callers pass neither.
         """
         node_id = int(node["id"])
-        machine, max_nics, _ = self._resolve_qemu_machine(node)
-        accel = _qemu_accel()
+        machine, max_nics, _ = machine_config or self._resolve_qemu_machine(node)
+        pci_radio = any(member["attachment"] == "vwifi-ath9k" for member in wireless_members or ())
+        accel = "kvm" if pci_radio else _qemu_accel()
         console_mode = node.get("console", "telnet")
         nic_model = _extra_str(extras, "qemu_nic") or "e1000"
         first_mac = node.get("firstmac") or extras.get("firstmac")
@@ -4378,7 +4445,7 @@ class NodeRuntimeService:
         single_disk = len(resolved_disks) < 2
         effective_boot_order = "" if single_disk else self._effective_boot_order(extras, bool(resolved_isos))
         nic_count = self._qemu_nic_device_count(
-            node, int(mgmt["index"]) if mgmt is not None else None
+            node, int(mgmt["index"]) if mgmt is not None else None, wireless_members
         )
         virtide_scsi_off = self._virtide_scsi_off(qemu_binary, qemu_version)
         # Issue #700: single-disk storage that QEMU places through an explicit controller
@@ -4393,10 +4460,11 @@ class NodeRuntimeService:
             and resolved_disks[0][0].bus in _QEMU_CONTROLLER_DISK_BUSES
         )
 
+        machine_option = f"type={machine}" if pci_radio else f"type={machine},accel={accel}"
         cmd: list[str] = [
             qemu_binary,
             "-display", "none",
-            "-machine", f"type={machine},accel={accel}",
+            "-machine", machine_option,
             "-smp", str(node.get("cpu", 1)),
             "-m", str(node.get("ram", 1024)),
             "-name", str(node.get("name", f"node-{node_id}")),
@@ -4447,15 +4515,34 @@ class NodeRuntimeService:
                 slot = i + 1
                 cmd += ["-device", f"pcie-root-port,id=rp{i},chassis={slot},slot={slot}"]
 
+        wireless_eth = {
+            int(member["interface_index"]): member
+            for member in wireless_members or ()
+            if member["attachment"] == "ethernet"
+        }
+        wireless_dir = wireless_dir if wireless_dir is not None else Path("<work-dir>")
+        wireless_macs = wireless_macs or {}
+
         for index in range(ethernet_count):
             if mgmt is not None and index == mgmt["index"]:
                 cmd += self._qemu_mgmt_nic_args(mgmt, nic_model, machine, max_nics)
                 continue
-            device_args = (
-                f"{nic_model},netdev=net{index},mac={self._mac_for_index(first_mac, index)}"
-            )
+            member = wireless_eth.get(index)
+            mac_addr = wireless_macs[member["endpoint"]] if member else self._mac_for_index(first_mac, index)
+            device_args = f"{nic_model},netdev=net{index},mac={mac_addr}"
             if machine == "q35" and index < max_nics:
                 device_args += f",bus=rp{index}"
+
+            if member is not None:
+                from app.services.runtime import wifi_seed
+
+                try:
+                    cmd += wifi_seed.ethernet_backend(wireless_dir, member, f"net{index}")
+                except ValueError as exc:
+                    raise NodeRuntimeError(str(exc)) from exc
+                cmd += ["-device", device_args]
+                continue
+
             mtu = self._qemu_host_mtu(
                 nic_model, (attachment_by_index.get(index) or {}).get("bridge_name")
             )
@@ -4498,6 +4585,18 @@ class NodeRuntimeService:
         if mgmt is not None and mgmt["index"] >= ethernet_count:
             cmd += self._qemu_mgmt_nic_args(mgmt, nic_model, machine, max_nics)
 
+        for member in wireless_members or ():
+            if member["attachment"] != "vwifi-ath9k":
+                continue
+            endpoint = member["endpoint"]
+            device_id = f"wifi-{endpoint}"
+            socket_path = str(wireless_dir / f"{endpoint}.sock").replace(",", ",,")
+            cmd += [
+                "-chardev", f"socket,id={device_id},path={socket_path},server=on,wait=off",
+                "-device",
+                f"vwifi-ath9k,id={device_id},chardev={device_id},macaddr={wireless_macs[endpoint]},node_id={endpoint}",
+            ]
+
         if single_disk_storage_follows_nics:
             # Issue #700: controller-bus single-disk storage, same placement rule as the
             # multi-disk path below.
@@ -4525,7 +4624,14 @@ class NodeRuntimeService:
                 nic_count=nic_count,
                 boot_spec=boot_spec,
             )
+        if wireless_members:
+            from app.services.runtime import wifi_seed
 
+            # Keep the serial controller after the existing PCI devices for auto-placement.
+            try:
+                cmd += wifi_seed.virtio_serial_args(wireless_dir, wireless_members)
+            except ValueError as exc:
+                raise NodeRuntimeError(str(exc)) from exc
         return cmd
 
     @staticmethod
@@ -4543,7 +4649,12 @@ class NodeRuntimeService:
         ]
 
     def _start_qemu_node(
-        self, lab_data: dict[str, Any], node: dict[str, Any]
+        self,
+        lab_data: dict[str, Any],
+        node: dict[str, Any],
+        *,
+        wireless_secrets: dict[str, str] | None = None,
+        wireless_preflight: Callable[[list[dict[str, Any]]], None] | None = None,
     ) -> dict[str, Any]:
         # Issue #175 (C1): hold node mutex for the entire boot path so
         # a concurrent reconcile/attach/detach cannot race the runtime write.
@@ -4556,7 +4667,10 @@ class NodeRuntimeService:
         ) == "dhcp_client"
         mgmt_lock = self._mgmt_address_lock(lab_id, node_id) if on_lab_bridge else nullcontext()
         with mgmt_lock, runtime_mutex.acquire_node_sync(lab_id, node_id):
-            return self._start_qemu_node_locked(lab_data, node, lab_id, node_id)
+            return self._start_qemu_node_locked(
+                lab_data, node, lab_id, node_id, wireless_secrets=wireless_secrets,
+                wireless_preflight=wireless_preflight,
+            )
 
     def _start_qemu_node_locked(
         self,
@@ -4564,41 +4678,67 @@ class NodeRuntimeService:
         node: dict[str, Any],
         lab_id: str,
         node_id: int,
+        *,
+        wireless_secrets: dict[str, str] | None = None,
+        wireless_preflight: Callable[[list[dict[str, Any]]], None] | None = None,
     ) -> dict[str, Any]:
         """Body of :meth:`_start_qemu_node`. Caller holds the per-(lab,
         node) node-scoped mutex (issue #175 C1).
         """
         extras = _node_extras(node)
-        architecture = _extra_str(extras, "architecture") or "x86_64"
-        qemu_version = _extra_str(extras, "qemu_version")
-        qemu_binary = self._resolve_qemu_binary(architecture, version=qemu_version)
-        if not qemu_binary:
-            if qemu_version:
-                # #278: the node pins a side-by-side QEMU version that is not
-                # installed on this host — a typed, actionable error instead
-                # of a raw file-not-found or a silent wrong-generation boot.
+        wireless_members, wireless_reserved = self._wireless_members_and_indices(lab_data, node_id)
+        if wireless_preflight is not None:
+            wireless_preflight(wireless_members)
+        extra_args = _extra_str(extras, "qemu_options")
+        vwifi = self.resolve_wireless_qemu(node, wireless_members, extras=extras)
+        if vwifi is not None:
+            vwifi_binary, vwifi_host_args, machine_config = vwifi
+            qemu_binary = str(vwifi_binary)
+            qemu_version = qemu_versions.VWIFI_VERSION
+        else:
+            architecture = _extra_str(extras, "architecture") or "x86_64"
+            qemu_version = _extra_str(extras, "qemu_version")
+            qemu_binary = self._resolve_qemu_binary(architecture, version=qemu_version)
+            if not qemu_binary:
+                if qemu_version:
+                    raise NodeRuntimeError(
+                        f"QEMU version {qemu_version} is not installed on this host "
+                        f"(no binary at {qemu_versions.version_binary(qemu_version, architecture)}). "
+                        f"Install the nova-ve-qemu-{qemu_version} package or clear the "
+                        f"node's QEMU version override."
+                    )
                 raise NodeRuntimeError(
-                    f"QEMU version {qemu_version} is not installed on this host "
-                    f"(no binary at {qemu_versions.version_binary(qemu_version, architecture)}). "
-                    f"Install the nova-ve-qemu-{qemu_version} package or clear the "
-                    f"node's QEMU version override."
+                    f"QEMU binary not found for arch {architecture}: {self.settings.QEMU_BINARY}"
                 )
-            raise NodeRuntimeError(
-                f"QEMU binary not found for arch {architecture}: {self.settings.QEMU_BINARY}"
+            machine_config = self._resolve_qemu_machine(node)
+            vwifi_host_args = []
+        machine, max_nics, hotplug_capable = machine_config
+        wireless_macs = self._resolve_wireless_macs(lab_data, node_id, wireless_members)
+        effective_forwards = self._preflight_wireless_interfaces(node, wireless_reserved)
+        work_dir = self._work_dir(lab_id, node_id)
+
+        wifi_domain = None
+        seed_iso = None
+        if wireless_members:
+            wifi_domain = self._load_wifi_domain()
+            if wifi_domain is None or not wifi_domain.wireless_supported():
+                raise NodeRuntimeError("Wireless simulation requires a compute host with the current wireless helper.")
+            # The seed builder checks media ownership, inputs and scoped secrets before writing any files.
+            seed_iso = self._wireless_seed(
+                lab_data, node_id, work_dir, wireless_members, secrets=wireless_secrets
             )
-        machine, max_nics, hotplug_capable = self._resolve_qemu_machine(node)
 
         # US-302: per-NIC TAP attachments. Pre-flight every declared
         # interface's bridge BEFORE we spawn QEMU so a missing bridge
         # surfaces a typed NodeRuntimeError instead of leaking a half-
         # started VM. SLIRP is opt-in via per-interface ``extras.uplink``.
-        attachments = self._qemu_attachments(lab_data, node)
+        attachments = self._qemu_attachments(lab_data, node, wireless_indices=wireless_reserved)
         self._ensure_attachment_bridges(lab_data, attachments)
 
-        work_dir = self._work_dir(lab_id, node_id)
         work_dir.mkdir(parents=True, exist_ok=True)
         image_name = str(node.get("image", "")).strip()
         disks, isos = discover_qemu_media(self.settings.IMAGES_DIR, image_name)
+
         # #701: validate a managed layout before anything is touched; its plan
         # supplies the disks (image media only the ISOs) and the bootindex
         # holder. A malformed layout is a typed error, never a name fallback.
@@ -4610,29 +4750,28 @@ class NodeRuntimeService:
             if len(managed_plan) > 1:
                 # Raises on an impossible slot layout while the node's disks are still untouched.
                 self._build_qemu_storage_args(
-                    machine=self._resolve_qemu_machine(node)[0],
+                    machine=machine,
                     qemu_version=qemu_version,
                     disk_overlays=[(disk.spec, disk.link_path) for disk in managed_plan],
                     isos=isos,
                     effective_boot_order=self._effective_boot_order(extras, bool(isos)),
                     qemu_binary=qemu_binary,
-                    nic_count=self._qemu_nic_device_count(node, self._mgmt_nic_index(node)),
+                    nic_count=self._qemu_nic_device_count(node, self._mgmt_nic_index(node), wireless_members),
                     boot_spec=managed_boot_spec,
                 )
         elif len(disks) > 1:
             # Raises on an impossible slot layout while the node's overlays are still untouched.
             self._build_qemu_storage_args(
-                machine=self._resolve_qemu_machine(node)[0],
+                machine=machine,
                 qemu_version=qemu_version,
                 disk_overlays=[(spec, work_dir / name) for spec, name in plan_qemu_disks(node, disks)],
                 isos=isos,
                 effective_boot_order=self._effective_boot_order(extras, bool(isos)),
                 qemu_binary=qemu_binary,
-                nic_count=self._qemu_nic_device_count(node, self._mgmt_nic_index(node)),
+                nic_count=self._qemu_nic_device_count(node, self._mgmt_nic_index(node), wireless_members),
             )
         disk_overlays = self._ensure_qemu_overlays(work_dir, node, disks, isos)
         overlay_path = disk_overlays[0][1] if disk_overlays else None
-        iso_path = isos[0] if isos else None
         stdout_log = work_dir / "stdout.log"
         stderr_log = work_dir / "stderr.log"
         console_mode = node.get("console", "telnet")
@@ -4654,7 +4793,6 @@ class NodeRuntimeService:
                     "RDP is only supported for Docker nodes that publish an RDP service."
                 )
             second_console_port = self._allocate_console_port(second_console_mode)
-        accel = _qemu_accel()
 
         qmp_socket_path = work_dir / "qmp.sock"
 
@@ -4670,7 +4808,11 @@ class NodeRuntimeService:
                 mgmt["gateway_cidr"] = lab_bridge["gateway_cidr"]
                 mgmt["ip"] = lab_bridge["container_ip_cidr"].split("/", 1)[0]
         planned_forwards = self._plan_qemu_port_forwards(
-            node=node, attachments=attachments, mgmt=mgmt, lab_data=lab_data
+            node=node,
+            attachments=attachments,
+            mgmt=mgmt,
+            lab_data=lab_data,
+            effective_rules=effective_forwards,
         )
         forward_by_role = {entry["console_role"]: entry for entry in planned_forwards if entry["console_role"]}
         if "primary" in forward_by_role:
@@ -4680,12 +4822,27 @@ class NodeRuntimeService:
         ethernet_count = int(node.get("ethernet", 0))
         node_interfaces = node.get("interfaces") or []
 
-        # Issue #174: provision a TAP for EVERY non-uplink boot ethernet
-        # before spawning QEMU. Connected ifaces also get attached to their
-        # bridge and brought UP. Unconnected ifaces are left with no master
-        # — the QEMU `set_link up=False` post-spawn keeps the guest carrier
-        # down. This makes the e1000 ↔ TAP peer permanent so "connect" is a
-        # host-only op (no QMP netdev swap needed).
+        if seed_iso is not None and seed_iso not in isos:
+            isos.append(seed_iso)
+        iso_path = isos[0] if isos else None
+
+        radio: dict[str, Any] = {}
+        if wifi_domain is not None:
+            try:
+                radio = wifi_domain.join_domain(lab_data, node_id, members=wireless_members)
+                if {ep["endpoint"]: ep["mac"] for ep in radio["endpoints"]} != wireless_macs:
+                    raise NodeRuntimeError("Wireless endpoint MAC allocation changed during node start; retry the start.")
+                revision = int((lab_data.get("meta") or {}).get("revision") or 0)
+                wifi_domain.sync_domains(lab_data, revision)
+            except Exception as exc:
+                if radio:
+                    self._leave_wireless_runtime(radio)
+                if isinstance(exc, NodeRuntimeError):
+                    raise
+                raise NodeRuntimeError(str(exc)) from exc
+
+        # The permanent boot TAP lets later connects change host attachment and
+        # guest carrier without swapping QEMU's netdev.
         provisioned_taps: list[str] = []
         # #438: a TAP found already present survived an earlier run and may
         # still carry the shaping of a link that is gone since.
@@ -4694,6 +4851,8 @@ class NodeRuntimeService:
             tap_names: dict[int, str] = {}
             for index in range(ethernet_count):
                 if mgmt is not None and index == mgmt["index"]:
+                    continue
+                if index in wireless_reserved:
                     continue
                 if self._interface_uplink(node_interfaces, index):
                     continue  # SLIRP user netdev, no TAP
@@ -4733,6 +4892,7 @@ class NodeRuntimeService:
         except Exception:
             for tap in provisioned_taps:
                 host_net.try_link_del(tap)
+            self._leave_wireless_runtime(radio)
             raise
 
         # #438: give every TAP the shaping its link's control record asks for,
@@ -4745,59 +4905,61 @@ class NodeRuntimeService:
             lab_data, lab_id, node_id, tap_names, reused_taps
         )
 
-        cmd = self._build_qemu_base_cmd(
-            node=node,
-            extras=extras,
-            lab_id=lab_id,
-            qemu_binary=qemu_binary,
-            console_port=console_port,
-            overlay_path=str(overlay_path) if overlay_path else "",
-            qmp_path=str(qmp_socket_path),
-            tap_names=tap_names,
-            attachment_by_index=attachment_by_index,
-            mgmt=mgmt,
-            second_console_mode=second_console_mode,
-            second_console_port=second_console_port,
-            port_forwards=planned_forwards,
-            qemu_version=qemu_version,
-            disk_overlays=disk_overlays,
-            isos=isos,
-            boot_spec=managed_boot_spec,
-            disks_from_layout=managed_layout is not None,
-        )
-        # Compute the NIC indices whose guest carrier starts OFF for the
-        # post-spawn QMP set_link calls. Issue #174: every non-uplink iface
-        # has a TAP, so distinguish by the attachment map (declared link to a
-        # network) — not by tap_names. #438: a connected NIC whose link
-        # control holds its carrier down starts off as well.
-        held_down = lab_link_runtime.held_down_interfaces(lab_data, node_id)
-        unconnected_nic_indices = [
-            i for i in range(ethernet_count)
-            if not self._interface_uplink(node_interfaces, i)
-            and (i not in attachment_by_index or i in held_down)
-            and i != (mgmt["index"] if mgmt is not None else None)
-        ]
-        # US-301: in-flight slot reservations for hot-plug race-window only
-        # (between slot-pick and device_add visibility in query-pci).
-        # Boot-time occupancy is detected live via query-pci; pre-seeding
-        # this list would mark every slot occupied and block all hot-adds.
-        allocated_slots: list[int] = []
-
-        extra_args = _extra_str(extras, "qemu_options")
-        if len(disk_overlays) >= 2:
-            extra_args = _without_boot_option(extra_args)
         try:
-            cmd = _merge_qemu_args(cmd, extra_args)
-        except ValueError as exc:
-            # Sweep TAPs we already created so the lab does not leak
-            # kernel objects when arg parsing rejects the launch.
-            for tap in provisioned_taps:
-                host_net.try_link_del(tap)
-            raise NodeRuntimeError(
-                f"Invalid qemu_options (template {node.get('template') or 'unknown'}): {exc}"
-            ) from exc
+            wireless_dir = Path(str(radio["directory"])) if radio.get("directory") else work_dir
+            cmd = self._build_qemu_base_cmd(
+                node=node,
+                extras=extras,
+                lab_id=lab_id,
+                qemu_binary=qemu_binary,
+                console_port=console_port,
+                overlay_path=str(overlay_path) if overlay_path else "",
+                qmp_path=str(qmp_socket_path),
+                tap_names=tap_names,
+                attachment_by_index=attachment_by_index,
+                mgmt=mgmt,
+                second_console_mode=second_console_mode,
+                second_console_port=second_console_port,
+                port_forwards=planned_forwards,
+                qemu_version=qemu_version,
+                disk_overlays=disk_overlays,
+                isos=isos,
+                boot_spec=managed_boot_spec,
+                disks_from_layout=managed_layout is not None,
+                wireless_members=wireless_members,
+                wireless_dir=wireless_dir,
+                wireless_macs=wireless_macs,
+                machine_config=machine_config,
+            )
+            # Compute the NIC indices whose guest carrier starts OFF for the
+            # post-spawn QMP set_link calls. Issue #174: every non-uplink iface
+            # has a TAP, so distinguish by the attachment map (declared link to a
+            # network) — not by tap_names. #438: a connected NIC whose link
+            # control holds its carrier down starts off as well.
+            held_down = lab_link_runtime.held_down_interfaces(lab_data, node_id)
+            unconnected_nic_indices = [
+                i for i in range(ethernet_count)
+                if not self._interface_uplink(node_interfaces, i)
+                and (i not in attachment_by_index or i in held_down)
+                and i != (mgmt["index"] if mgmt is not None else None)
+                and i not in wireless_reserved
+            ]
+            # US-301: in-flight slot reservations for hot-plug race-window only
+            # (between slot-pick and device_add visibility in query-pci).
+            # Boot-time occupancy is detected live via query-pci; pre-seeding
+            # this list would mark every slot occupied and block all hot-adds.
+            allocated_slots: list[int] = []
 
-        try:
+            if len(disk_overlays) >= 2:
+                extra_args = _without_boot_option(extra_args)
+            try:
+                cmd = _merge_qemu_args(cmd, extra_args)
+            except ValueError as exc:
+                raise NodeRuntimeError(
+                    f"Invalid qemu_options (template {node.get('template') or 'unknown'}): {exc}"
+                ) from exc
+
+            cmd += vwifi_host_args
             with stdout_log.open("ab") as stdout_handle, stderr_log.open("ab") as stderr_handle:
                 process = subprocess.Popen(
                     cmd,
@@ -4810,6 +4972,7 @@ class NodeRuntimeService:
         except Exception:
             for tap in provisioned_taps:
                 host_net.try_link_del(tap)
+            self._leave_wireless_runtime(radio)
             raise
 
         time.sleep(0.1)
@@ -4817,6 +4980,7 @@ class NodeRuntimeService:
             error = self._tail_text(stderr_log, 40) or self._tail_text(stdout_log, 40)
             for tap in provisioned_taps:
                 host_net.try_link_del(tap)
+            self._leave_wireless_runtime(radio)
             raise NodeRuntimeError(error or "QEMU exited immediately after start")
 
         process_info = psutil.Process(process.pid)
@@ -4851,6 +5015,7 @@ class NodeRuntimeService:
                 pass
             for tap in provisioned_taps:
                 host_net.try_link_del(tap)
+            self._leave_wireless_runtime(radio)
             raise NodeRuntimeError(
                 f"Failed to register QEMU PID in runtime registry: {exc}"
             ) from exc
@@ -4858,12 +5023,12 @@ class NodeRuntimeService:
             try:
                 self._wire_qemu_mgmt(lab_id, node_id, mgmt, process.pid)
             except Exception:
-                self._undo_qemu_start(process, lab_id, node_id)
+                self._undo_qemu_start(process, lab_id, node_id, wireless_runtime=radio)
                 raise
         try:
             self._start_forward_proxies(lab_id, node_id, "qemu", process.pid, planned_forwards)
         except Exception:
-            self._undo_qemu_start(process, lab_id, node_id)
+            self._undo_qemu_start(process, lab_id, node_id, wireless_runtime=radio)
             raise
 
         return {
@@ -4912,6 +5077,7 @@ class NodeRuntimeService:
                 }
                 for a in attachments
             ],
+            "wireless": radio or None,
             "started_at": time.time(),
         }
 
@@ -4930,8 +5096,28 @@ class NodeRuntimeService:
         """
         entry = self._routed(lab_data, node_id)
         if entry is not None:
+            from app.services.cluster import wireless_start
+
+            cluster = self._cluster()
             with self._cluster_errors():
-                return self._cluster().query("qemu_preview", entry, lab=lab_data)
+                request_lab = lab_data
+                if wireless_start.domains_for_node(lab_data, node_id):
+                    from app.services.cluster.service import cluster_service
+
+                    host_id = cluster.target(entry)
+                    domains = cluster_service._wireless_domain_targets(lab_data, check_capabilities=False)
+                    host_domains = domains.get(host_id, [])
+                    peer_ids = {
+                        str(member["node_id"])
+                        for domain in host_domains
+                        for member in domain["members"]
+                    }
+                    nodes = {
+                        key: {**node, "assigned_host_id": host_id} if key in peer_ids else node
+                        for key, node in lab_data["nodes"].items()
+                    }
+                    request_lab = {**lab_data, "nodes": nodes, "wireless_domains": host_domains}
+                return cluster.query("qemu_preview", entry, lab=wireless_start.without_secrets(request_lab))
         node = (lab_data.get("nodes") or {}).get(str(node_id))
         if node is None:
             raise NodeRuntimeError(f"Node {node_id} not found in lab.")
@@ -4950,18 +5136,31 @@ class NodeRuntimeService:
 
         # ── Stopped node: dry-run ─────────────────────────────────────────
         extras = _node_extras(node)
-        architecture = _extra_str(extras, "architecture") or "x86_64"
-        qemu_version = _extra_str(extras, "qemu_version")
-        qemu_binary = self._resolve_qemu_binary(architecture, version=qemu_version) or (
-            f"qemu-system-{architecture}"
-        )
+        wireless_members, wireless_reserved = self._wireless_members_and_indices(lab_data, node_id)
+        extra_args = _extra_str(extras, "qemu_options")
+        vwifi = self.resolve_wireless_qemu(node, wireless_members, extras=extras)
+        if vwifi is not None:
+            vwifi_binary, vwifi_host_args, machine_config = vwifi
+            qemu_binary = str(vwifi_binary)
+            qemu_version = qemu_versions.VWIFI_VERSION
+            version_installed = True
+        else:
+            architecture = _extra_str(extras, "architecture") or "x86_64"
+            qemu_version = _extra_str(extras, "qemu_version")
+            resolved_binary = self._resolve_qemu_binary(architecture, version=qemu_version)
+            qemu_binary = resolved_binary or f"qemu-system-{architecture}"
+            version_installed = resolved_binary is not None if qemu_version else None
+            machine_config = self._resolve_qemu_machine(node)
+            vwifi_host_args = []
+        effective_forwards = self._preflight_wireless_interfaces(node, wireless_reserved)
 
         ethernet_count = int(node.get("ethernet", 0))
-        attachments = self._qemu_attachments(lab_data, node)
+        attachments = self._qemu_attachments(lab_data, node, wireless_indices=wireless_reserved)
         attachment_by_index: dict[int, dict[str, Any]] = {
             int(a["interface_index"]): a for a in attachments
         }
         node_interfaces = node.get("interfaces") or []
+        wireless_macs = self._resolve_wireless_macs(lab_data, node_id, wireless_members)
         # Issue #174: every non-uplink boot iface uses a TAP (connected or not).
         mgmt = self._qemu_mgmt_plan(lab_id, node)
         tap_names = {
@@ -4969,11 +5168,17 @@ class NodeRuntimeService:
             for index in range(ethernet_count)
             if not self._interface_uplink(node_interfaces, index)
             and not (mgmt is not None and index == mgmt["index"])
+            and index not in wireless_reserved
         }
 
         try:
             preview_forwards = self._plan_qemu_port_forwards(
-                node=node, attachments=attachments, mgmt=mgmt, lab_data=lab_data, allocate_ports=False
+                node=node,
+                attachments=attachments,
+                mgmt=mgmt,
+                lab_data=lab_data,
+                allocate_ports=False,
+                effective_rules=effective_forwards,
             )
         except NodeRuntimeError:
             # A management address is only known once the node starts.
@@ -4981,6 +5186,11 @@ class NodeRuntimeService:
 
         image_name = str(node.get("image", "")).strip()
         disks, preview_isos = discover_qemu_media(self.settings.IMAGES_DIR, image_name)
+        preview_seed = self._wireless_seed(
+            lab_data, node_id, self._work_dir(lab_id, node_id), wireless_members, preview=True
+        )
+        if preview_seed is not None:
+            preview_isos.append(Path("<work-dir>") / preview_seed.name)
         preview_boot_spec: QemuDiskSpec | None = None
         disks_from_layout = False
         preview_disk_overlays: list[tuple[QemuDiskSpec, Path]]
@@ -5021,9 +5231,12 @@ class NodeRuntimeService:
             isos=preview_isos,
             boot_spec=preview_boot_spec,
             disks_from_layout=disks_from_layout,
+            wireless_members=wireless_members,
+            wireless_dir=Path("<work-dir>"),
+            wireless_macs=wireless_macs,
+            machine_config=machine_config,
         )
 
-        extra_args = _extra_str(extras, "qemu_options")
         if len(preview_disk_overlays) >= 2:
             extra_args = _without_boot_option(extra_args)
         try:
@@ -5049,6 +5262,8 @@ class NodeRuntimeService:
                 current_flag = tok
             source = "user" if current_flag in user_flags else "default"
             tokens.append({"token": tok, "source": source})
+        for tok in vwifi_host_args:
+            tokens.append({"token": tok, "source": "default"})
 
         return {
             "tokens": tokens,
@@ -5056,12 +5271,7 @@ class NodeRuntimeService:
             # #278: which emulator this node would boot on right now.
             "qemu_binary": qemu_binary,
             "qemu_version": qemu_version or qemu_versions.default_version(),
-            "qemu_version_installed": (
-                None
-                if not qemu_version
-                else qemu_versions.resolve_version_binary(qemu_version, architecture)
-                is not None
-            ),
+            "qemu_version_installed": version_installed,
         }
 
     def node_disks(self, lab_data: dict[str, Any], node_id: int) -> dict[str, Any]:
@@ -5223,6 +5433,46 @@ class NodeRuntimeService:
                 requested_port=entry["requested_host_port"],
             )
 
+    @staticmethod
+    def _qemu_forward_index(rule: dict[str, Any], mgmt_index: int | None) -> int:
+        index = rule["interface_index"]
+        return index if index is not None else (mgmt_index if mgmt_index is not None else 0)
+
+    def _preflight_wireless_interfaces(
+        self, node: dict[str, Any], reserved: set[int]
+    ) -> list[dict[str, Any]] | None:
+        if not reserved:
+            return None
+        node_id = node["id"]
+        count = int(node.get("ethernet", 0))
+        mgmt_index = self._mgmt_nic_index(node)
+        if mgmt_index in reserved:
+            raise NodeRuntimeError(
+                f"Interface {mgmt_index} on node {node_id} cannot serve as both management NIC and wireless endpoint."
+            )
+        interfaces = node.get("interfaces") or []
+        for index in sorted(reserved):
+            if not 0 <= index < count:
+                raise NodeRuntimeError(f"Wireless endpoint requires an Ethernet NIC at index {index} on node {node_id}.")
+            if self._interface_uplink(interfaces, index):
+                raise NodeRuntimeError(
+                    f"Interface {index} on node {node_id} is reserved for a wireless endpoint and cannot use uplink."
+                )
+        for offset, interface in enumerate(interfaces):
+            if not isinstance(interface, dict):
+                continue
+            index = int(interface.get("index", offset))
+            if index in reserved and int(interface.get("network_id") or 0) > 0:
+                raise NodeRuntimeError(
+                    f"Interface {index} on node {node_id} is reserved for a wireless endpoint and cannot be wired."
+                )
+        rules = self._resolve_effective_port_forwards(node)
+        for rule in rules:
+            index = self._qemu_forward_index(rule, mgmt_index)
+            if index in reserved:
+                raise NodeRuntimeError(f"Port forwarding cannot target wireless-reserved interface {index}.")
+        return rules
+
     def _plan_qemu_port_forwards(
         self,
         *,
@@ -5249,8 +5499,7 @@ class NodeRuntimeService:
 
         planned: list[dict[str, Any]] = []
         for rule in rules:
-            raw_index = rule.get("interface_index")
-            index = int(raw_index) if raw_index is not None else (mgmt_index if mgmt_index is not None else 0)
+            index = self._qemu_forward_index(rule, mgmt_index)
             explicit_ip = rule["target_ip"]
             bind_bridge: str | None = None
             netns = ""
@@ -5515,7 +5764,11 @@ class NodeRuntimeService:
                 ) from exc
 
     def _qemu_attachments(
-        self, lab_data: dict[str, Any], node: dict[str, Any]
+        self,
+        lab_data: dict[str, Any],
+        node: dict[str, Any],
+        *,
+        wireless_indices: set[int] | None = None,
     ) -> list[dict[str, Any]]:
         """Resolve per-interface bridge attachments for a QEMU node.
 
@@ -5559,11 +5812,15 @@ class NodeRuntimeService:
         interfaces = node.get("interfaces") or []
         ethernet_count = int(node.get("ethernet", 0))
         mgmt_index = self._mgmt_nic_index(node)
+        if wireless_indices is None:
+            from app.services import wireless
+
+            wireless_indices = set(wireless.reserved_interfaces(lab_data, node_id))
         for index, interface in enumerate(interfaces):
             if not isinstance(interface, dict):
                 continue
             interface_index = int(interface.get("index", index))
-            if interface_index in seen_indices or interface_index == mgmt_index:
+            if interface_index in seen_indices or interface_index == mgmt_index or interface_index in wireless_indices:
                 continue
             network_id = int(interface.get("network_id") or 0)
             if not network_id:
@@ -5594,7 +5851,7 @@ class NodeRuntimeService:
         # (no explicit ``interfaces[]`` record) — the QEMU NIC count is
         # driven by ``ethernet`` and these still need a TAP.
         for interface_index, network_id in link_map.items():
-            if interface_index in seen_indices or interface_index == mgmt_index:
+            if interface_index in seen_indices or interface_index == mgmt_index or interface_index in wireless_indices:
                 continue
             if interface_index >= ethernet_count:
                 continue
@@ -5621,7 +5878,8 @@ class NodeRuntimeService:
         attachments.sort(key=lambda item: item["interface_index"])
         return attachments
 
-    def _resolve_qemu_machine(self, node: dict[str, Any]) -> tuple[str, int, bool]:
+    @staticmethod
+    def _resolve_qemu_machine(node: dict[str, Any]) -> tuple[str, int, bool]:
         """Resolve machine type, max_nics, and hotplug capability for a QEMU node.
 
         Resolution chain (US-301):
@@ -6495,7 +6753,14 @@ class NodeRuntimeService:
         except host_net.HostNetError as exc:
             raise NodeRuntimeError(f"Management NIC setup failed: {exc}") from exc
 
-    def _undo_qemu_start(self, process: subprocess.Popen[bytes], lab_id: str, node_id: int) -> None:
+    def _undo_qemu_start(
+        self,
+        process: subprocess.Popen[bytes],
+        lab_id: str,
+        node_id: int,
+        *,
+        wireless_runtime: dict[str, Any] | None = None,
+    ) -> None:
         """Terminate a QEMU process whose node cannot be wired, and sweep what its start created."""
         try:
             os.killpg(process.pid, signal.SIGTERM)
@@ -6503,6 +6768,10 @@ class NodeRuntimeService:
             pass
         self._unregister_pid(process.pid)
         host_net.sweep_node_host_ifaces(lab_id, node_id)
+        if wireless_runtime:
+            self._leave_wireless_runtime(wireless_runtime)
+        else:
+            self._leave_wireless_node(lab_id, node_id)
 
     def attach_docker_interface(
         self,
@@ -7056,6 +7325,10 @@ class NodeRuntimeService:
             raise NodeRuntimeError(
                 f"Interface {interface_index} on node {node_id} is reserved for the management NIC."
             )
+        if int(interface_index) in self._runtime_wireless_indices(runtime):
+            raise NodeRuntimeError(
+                f"Interface {interface_index} on node {node_id} is reserved for a wireless radio endpoint."
+            )
 
         bridge = bridge_name or host_net.bridge_name(lab_id, int(network_id))
         if not host_net.bridge_exists(bridge):
@@ -7552,6 +7825,10 @@ class NodeRuntimeService:
                 "state": "absent",
                 "reason": f"runtime kind={runtime.get('kind')!r}, expected 'qemu'",
             }
+        if int(interface_index) in self._runtime_wireless_indices(runtime):
+            raise NodeRuntimeError(
+                f"Interface {interface_index} on node {node_id} is reserved for a wireless radio endpoint."
+            )
 
         # Locate the matching attachment record. Missing means the iface
         # is already detached — idempotent no-op.
@@ -8062,6 +8339,8 @@ class NodeRuntimeService:
         boot_ethernet: int,
         expected: dict[int, dict],
         attachments: list[dict],
+        *,
+        wireless_indices: set[int] | None = None,
     ) -> dict[int, str]:
         """Apply planned host changes before setting a node's guest carrier."""
         changes: dict[str, host_net.TapChange] = {}
@@ -8079,8 +8358,9 @@ class NodeRuntimeService:
                 if recorded_taps.setdefault(index, tap) != tap:
                     failures[index] = "Conflicting stale TAP records for this interface."
 
+        reserved_wireless = wireless_indices or set()
         for index in range(boot_ethernet):
-            if index in failures:
+            if index in failures or index in reserved_wireless:
                 continue
             want = expected.get(index)
             tap = (
@@ -8133,6 +8413,7 @@ class NodeRuntimeService:
 
         boot_ethernet = int(runtime.get("boot_ethernet") or 0)
         mgmt_index = runtime.get("mgmt_nic_index")
+        wireless_indices = self._runtime_wireless_indices(runtime)
 
         # Build expected boot-iface attachments from the lab's links[].
         expected: dict[int, dict] = {}
@@ -8162,7 +8443,7 @@ class NodeRuntimeService:
                     continue
                 # We only reconcile boot ifaces here, and never the one the
                 # management NIC occupies.
-                if idx >= boot_ethernet or idx == mgmt_index:
+                if idx >= boot_ethernet or idx == mgmt_index or idx in wireless_indices:
                     continue
                 # The peer must point at a network for this to be a TAP-on-bridge link.
                 if "network_id" not in peer:
@@ -8207,7 +8488,14 @@ class NodeRuntimeService:
             attachments = list(runtime.get("interface_attachments") or [])
 
         host_failures = (
-            self._reconcile_boot_taps(lab_id, node_id, boot_ethernet, expected, attachments)
+            self._reconcile_boot_taps(
+                lab_id,
+                node_id,
+                boot_ethernet,
+                expected,
+                attachments,
+                wireless_indices=wireless_indices,
+            )
             if batch_host else {}
         )
         warnings.extend(
@@ -8317,7 +8605,13 @@ class NodeRuntimeService:
                     recorded_boot_indices.add(idx)
 
         for idx in range(boot_ethernet):
-            if idx in expected or idx in recorded_boot_indices or idx in host_failures or idx == mgmt_index:
+            if (
+                idx in expected
+                or idx in recorded_boot_indices
+                or idx in host_failures
+                or idx == mgmt_index
+                or idx in wireless_indices
+            ):
                 continue
 
             tap = host_net.tap_name(lab_id, node_id, idx)
@@ -9172,6 +9466,7 @@ class NodeRuntimeService:
     def _stop_qemu_runtime(self, runtime: dict[str, Any], *, confirm_stopped: bool = False) -> None:
         try:
             self._terminate_qemu_runtime(runtime, confirm_stopped=confirm_stopped)
+            self._leave_wireless_runtime(runtime)
         finally:
             mgmt = runtime.get("mgmt")
             if isinstance(mgmt, dict) and runtime.get("lab_id") and runtime.get("node_id") is not None:
@@ -9180,6 +9475,263 @@ class NodeRuntimeService:
                     self._sync_mgmt_dnsmasq(lab_id, mgmt["bridge"], mgmt["gateway_cidr"])
                 else:
                     host_net.sweep_node_host_ifaces(lab_id, node_id)
+
+    @staticmethod
+    def _load_wifi_domain():
+        try:
+            from app.services.runtime import wifi_domain
+        except ImportError:
+            return None
+        return wifi_domain
+
+    @staticmethod
+    def _resolve_wireless_macs(
+        lab_data: dict[str, Any], node_id: int, wireless_members: list[dict[str, Any]]
+    ) -> dict[str, str]:
+        if not wireless_members:
+            return {}
+        from app.services.runtime import wifi_seed
+
+        try:
+            mac_map = wifi_seed.validate_wireless_macs(lab_data, members=wireless_members)
+            return {member["endpoint"]: mac_map[(node_id, member["endpoint"])] for member in wireless_members}
+        except KeyError as exc:
+            raise NodeRuntimeError(f"Wireless endpoint MAC allocation changed for node {node_id}; retry.") from exc
+        except (ValueError, RuntimeError) as exc:
+            raise NodeRuntimeError(str(exc)) from exc
+
+    @classmethod
+    def resolve_wireless_qemu(
+        cls, node: dict[str, Any], members: list[dict[str, Any]], *, extras: dict[str, Any] | None = None,
+    ) -> tuple[Path, list[str], tuple[str, int, bool]] | None:
+        extras = _node_extras(node) if extras is None else extras
+        extra_args = _extra_str(extras, "qemu_options")
+        cls._validate_wireless_qemu_options(extra_args, members)
+        radios = [member["endpoint"] for member in members if member["attachment"] == "vwifi-ath9k"]
+        if not radios:
+            return None
+        if (_extra_str(extras, "architecture") or "x86_64") != "x86_64":
+            raise NodeRuntimeError("vwifi-ath9k requires an x86_64 QEMU node.")
+        version = _extra_str(extras, "qemu_version")
+        if version and version != qemu_versions.VWIFI_VERSION:
+            raise NodeRuntimeError(f"vwifi-ath9k requires managed QEMU {qemu_versions.VWIFI_VERSION}; clear the version override.")
+        if not qemu_versions.vwifi_kvm_available():
+            raise VwifiUnavailableError("vwifi-ath9k requires KVM accessible to the backend service.")
+        if any(not re.fullmatch(r"[A-Za-z0-9_-]{1,31}", endpoint) for endpoint in radios):
+            raise NodeRuntimeError("vwifi-ath9k endpoint IDs must contain 1–31 ASCII letters, digits, dashes or underscores.")
+        binary = qemu_versions.resolve_vwifi_binary()
+        if binary is None:
+            raise VwifiUnavailableError(
+                f"The managed vwifi-ath9k QEMU {qemu_versions.VWIFI_VERSION} build is unavailable at "
+                f"{qemu_versions.vwifi_binary_path()}; provision a compatible executable on this compute host."
+            )
+        machine_config = cls._resolve_qemu_machine(node)
+        return binary, cls._vwifi_qemu_host_args(extra_args, machine_config[0]), machine_config
+
+    @staticmethod
+    def _vwifi_qemu_host_args(extra_args: str, machine: str) -> list[str]:
+        from app.services.template_service import qemu_options_problem
+
+        if problem := qemu_options_problem(extra_args):
+            raise NodeRuntimeError(f"Invalid qemu_options: {problem}")
+        tokens = shlex.split(extra_args)
+        option_names: set[str] = set()
+        machine_accel = False
+        for flag, values in _parse_qemu_tokens(tokens):
+            if not flag.startswith("-"):
+                continue
+            name = flag.lstrip("-").partition("=")[0]
+            option_names.add(name)
+            if name in {"device", "chardev", "readconfig", "global", "net", "nic", "netdev"}:
+                raise NodeRuntimeError(f"qemu_options cannot override managed vwifi-ath9k PCI devices with -{name}.")
+            if name in {"accel", "machine", "M"} and not values:
+                raise NodeRuntimeError(f"qemu_options -{name} requires an argument.")
+            if name == "accel" and values[0].partition(",")[0] != "kvm":
+                raise NodeRuntimeError("vwifi-ath9k requires KVM; qemu_options cannot choose a different accelerator.")
+            if name not in {"machine", "M"}:
+                continue
+            fields = values[0].split(",")
+            for index, field in enumerate(fields):
+                key, separator, value = field.partition("=")
+                if key == "accel":
+                    if value != "kvm":
+                        raise NodeRuntimeError("vwifi-ath9k requires KVM; qemu_options cannot choose a different accelerator.")
+                    machine_accel = True
+                if key == "type" or (index == 0 and not separator):
+                    machine_type = value if separator else key
+                    prefix = "pc-q35-" if machine == "q35" else "pc-i440fx-"
+                    if machine_type != machine and not machine_type.startswith(prefix):
+                        raise NodeRuntimeError(f"vwifi-ath9k requires the node's {machine} PCI machine.")
+        if machine_accel and "accel" in option_names:
+            raise NodeRuntimeError("Select KVM through either -machine or -accel, not both.")
+        args = [] if machine_accel or "accel" in option_names else ["-accel", "kvm"]
+
+        data = qemu_versions.VWIFI_QEMU_DATA
+        if "L" not in option_names and data.is_dir():
+            args += ["-L", str(data)]
+        if not {"bios", "L"} & option_names:
+            if not (data / "bios-256k.bin").is_file():
+                bios = qemu_versions.VWIFI_SEABIOS
+                if not bios.is_file():
+                    raise NodeRuntimeError(f"SeaBIOS for vwifi-ath9k is missing; install firmware at {bios}.")
+                args += ["-bios", str(bios)]
+        return args
+
+    @staticmethod
+    def _scope_wireless_secrets(
+        lab_id: str,
+        node_id: int,
+        wireless_members: list[dict[str, Any]],
+        wireless_secrets: dict[str, str] | None,
+    ) -> dict[str, str] | None:
+        if wireless_secrets is None:
+            return None
+        if not wireless_secrets or not wireless_members:
+            return {}
+        from app.services import wireless
+
+        scoped: dict[str, str] = {}
+        for member in wireless_members:
+            ep_id = str(member.get("endpoint") or "")
+            if not ep_id:
+                continue
+            try:
+                sec_key = wireless.secret_name(lab_id, int(node_id), ep_id)
+            except ValueError:
+                sec_key = ""
+            if ep_id in wireless_secrets and isinstance(wireless_secrets[ep_id], str):
+                scoped[ep_id] = wireless_secrets[ep_id]
+                if sec_key:
+                    scoped[sec_key] = wireless_secrets[ep_id]
+            elif sec_key and sec_key in wireless_secrets and isinstance(wireless_secrets[sec_key], str):
+                scoped[sec_key] = wireless_secrets[sec_key]
+                scoped[ep_id] = wireless_secrets[sec_key]
+        return scoped
+
+    @classmethod
+    def _wireless_seed(
+        cls,
+        lab_data: dict[str, Any],
+        node_id: int,
+        directory: Path,
+        members: list[dict[str, Any]],
+        *,
+        preview: bool = False,
+        secrets: dict[str, str] | None = None,
+    ) -> Path | None:
+        if not members:
+            return None
+        from app.services.runtime import wifi_seed
+
+        scoped = cls._scope_wireless_secrets(cls._lab_id(lab_data), node_id, members, secrets)
+        try:
+            return wifi_seed.seed_for_node(
+                lab_data, node_id, directory, members=members, preview=preview, secrets=scoped
+            )
+        except (ValueError, RuntimeError, OSError) as exc:
+            raise NodeRuntimeError(str(exc)) from exc
+
+    @staticmethod
+    def _validate_wireless_qemu_options(extra_args: str, wireless_members: list[dict[str, Any]]) -> None:
+        if not wireless_members:
+            return
+        from app.services.runtime import wifi_seed
+
+        port_count = wifi_seed.virtio_serial_port_count(wireless_members)
+        if port_count > wifi_seed.MAX_VIRTIO_SERIAL_DATA_PORTS:
+            raise NodeRuntimeError(
+                f"A node supports at most {wifi_seed.MAX_VIRTIO_SERIAL_DATA_PORTS} wireless serial ports."
+            )
+        if not extra_args:
+            return
+        ethernet = any(member["attachment"] == "ethernet" for member in wireless_members)
+        if not (ethernet or port_count):
+            return
+
+        try:
+            tokens = shlex.split(extra_args)
+        except ValueError as exc:
+            if port_count:
+                raise NodeRuntimeError(f"Invalid qemu_options for wireless serial ports: {exc}") from exc
+            return
+        flags = {tok.lstrip("-").partition("=")[0] for tok in tokens if tok.startswith("-")}
+        if port_count:
+            chardev_ref = re.compile(rf"(?:^chardev:|(?:^|,)chardev=){wifi_seed.VIRTIO_SERIAL_ID}-")
+            if flags & {"device", "chardev", "global", "readconfig", "set"} or any(
+                chardev_ref.search(tok) for tok in tokens
+            ):
+                raise NodeRuntimeError(
+                    "qemu_options cannot override or reference managed wireless serial devices or backends."
+                )
+        if ethernet and flags & {"netdev", "device", "net", "nic"}:
+            raise NodeRuntimeError("qemu_options cannot override devices or backends on a node with wireless Ethernet endpoints.")
+
+    @staticmethod
+    def _wireless_members_and_indices(lab_data: dict[str, Any], node_id: int) -> tuple[list[dict[str, Any]], set[int]]:
+        from app.services import wireless
+
+        try:
+            members = wireless.members(lab_data, int(node_id))
+        except ValueError as exc:
+            raise NodeRuntimeError(str(exc)) from exc
+        indices = {m["interface_index"] for m in members if m["attachment"] == "ethernet"}
+        return members, indices
+
+    @staticmethod
+    def _runtime_wireless_indices(runtime: dict[str, Any]) -> set[int]:
+        wireless_rt = runtime.get("wireless")
+        if not isinstance(wireless_rt, dict):
+            return set()
+        return {
+            int(ep["interface_index"])
+            for ep in (wireless_rt.get("endpoints") or [])
+            if isinstance(ep, dict) and "interface_index" in ep
+        }
+
+    @classmethod
+    def _leave_wireless_runtime(cls, runtime: dict[str, Any] | None) -> None:
+        if not isinstance(runtime, dict):
+            return
+        wireless_rt = runtime.get("wireless") if "wireless" in runtime else runtime
+        if not isinstance(wireless_rt, dict) or not wireless_rt:
+            return
+        wifi_domain = cls._load_wifi_domain()
+        if wifi_domain is None:
+            return
+        try:
+            wifi_domain.leave_domain(wireless_rt)
+        except Exception as exc:  # noqa: BLE001
+            _logger.warning("wireless leave_domain failed: %s", exc)
+
+    @classmethod
+    def _leave_wireless_node(cls, lab_id: str, node_id: int) -> None:
+        wifi_domain = cls._load_wifi_domain()
+        if wifi_domain is None:
+            return
+        try:
+            wifi_domain.leave_node(lab_id, int(node_id))
+        except Exception as exc:  # noqa: BLE001
+            _logger.warning("wireless leave_node(%s, %s) failed: %s", lab_id, node_id, exc)
+
+    @classmethod
+    def _cleanup_wireless_node(cls, lab_id: str, node_id: int) -> None:
+        wifi_domain = cls._load_wifi_domain()
+        if wifi_domain is None:
+            return
+        try:
+            wifi_domain.cleanup_node(lab_id, int(node_id))
+        except Exception as exc:  # noqa: BLE001
+            _logger.warning("wireless cleanup_node(%s, %s) failed: %s", lab_id, node_id, exc)
+
+    @classmethod
+    def _recover_wireless_domains(cls, known_labs: dict[str, dict[str, Any]]) -> None:
+        wifi_domain = cls._load_wifi_domain()
+        if wifi_domain is None:
+            return
+        try:
+            wifi_domain.recover_from_registry(known_labs=known_labs)
+        except Exception as exc:  # noqa: BLE001
+            _logger.warning("wireless recover_from_registry failed: %s", exc)
 
     def _terminate_qemu_runtime(self, runtime: dict[str, Any], *, confirm_stopped: bool = False) -> None:
         pid = runtime.get("pid")

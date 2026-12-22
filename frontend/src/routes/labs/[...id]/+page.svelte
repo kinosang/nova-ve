@@ -25,7 +25,8 @@
     Network as NetworkIcon,
     RefreshCw,
     Server,
-    Sparkles
+    Sparkles,
+    Wifi
   } from 'lucide-svelte';
   import { authStore } from '$lib/stores/auth';
   import { apiGetData, apiRequest, ApiError } from '$lib/api';
@@ -62,6 +63,7 @@
   import SnippetRunner from '$lib/components/canvas/SnippetRunner.svelte';
   import SnippetRunsPanel from '$lib/components/canvas/SnippetRunsPanel.svelte';
   import LabSnippetsPanel from '$lib/components/canvas/LabSnippetsPanel.svelte';
+  import WirelessDomains from '$lib/components/labs/WirelessDomains.svelte';
   import InfoPanelStack from '$lib/components/canvas/InfoPanelStack.svelte';
   import { infoPanels } from '$lib/stores/infoPanels';
   import type {
@@ -71,7 +73,8 @@
     Link,
     NetworkData,
     NodeData,
-    TopologyLink
+    TopologyLink,
+    WirelessSnapshot
   } from '$lib/types';
   import { consoleLeaseKey, consoleLeases, type LinkChangeEvent } from '$lib/stores/labWs';
   import ConsoleLeaseBanner from '$lib/components/labs/ConsoleLeaseBanner.svelte';
@@ -96,6 +99,9 @@
   // runner always follows that tab's current console attachment.
   let snippetRunnerTabId: number | null = null;
   let labSnippetsOpen = false;
+  let wirelessOpen = false;
+  let wirelessFocus: { nodeId: number; endpoint?: string } | null = null;
+  let canvasLocked = false;
   let initialSnippetId: string | null = null;
   let snippetRunnerSequence = 0;
   type ConsoleBounds = ConsoleBoundsShape;
@@ -198,6 +204,7 @@
   let routeEpoch = 0;
   let labRefreshQueue: ReturnType<typeof createLabRefreshQueue> | undefined;
   let refreshFailureReported = false;
+  let wirelessSnapshotSynced = false;
   // #438: the lab assistant stays hidden until the server reports it enabled.
   let assistantStatus: AssistantStatus | null = null;
   let assistantOpen = false;
@@ -230,6 +237,8 @@
   $: totalVCpu = nodeList.reduce((total, node) => total + (node.cpu ?? 0), 0);
   $: runningConsoleNodes = nodeList.filter((node) => node.status === 2 && !node.transientStatus);
   $: runningNodeCount = runningConsoleNodes.length;
+  $: wirelessDomainCount = $labState.wirelessDomains.length;
+  $: wirelessAttention = Object.values($labState.wirelessStatus).some((entry) => Boolean(entry.error));
   $: currentUserLabel = $authStore.user?.name || $authStore.user?.username || 'Operator';
   $: consoleTabCount = consoleWorkspace?.tabs.length ?? 0;
   $: consoleSelectorWindows =
@@ -401,6 +410,9 @@
       snippetRunsTarget = null;
       snippetRunnerTabId = null;
       labSnippetsOpen = false;
+      wirelessOpen = false;
+      wirelessFocus = null;
+      canvasLocked = false;
       assistantPlan = null;
       void (isLabIndexRoute ? loadLabIndex() : loadLab());
     }
@@ -459,6 +471,7 @@
       loading = true;
       error = '';
     }
+    wirelessSnapshotSynced = false;
 
     try {
       if (reconcileRuntime) {
@@ -482,20 +495,42 @@
 
       function readSnapshot() {
         const links = apiGetData<Link[]>(`/labs/${requestedLab}/links`, fetchOptions);
+        const wireless = apiGetData<Partial<WirelessSnapshot>>(
+          `/labs/${requestedLab}/wireless`,
+          { ...fetchOptions, suppressToast: true }
+        ).catch(() => null);
         return Promise.all([
           apiGetData<LabMeta>(`/labs/${requestedLab}`, fetchOptions),
           apiGetData<Record<string, NodeData>>(`/labs/${requestedLab}/nodes`, fetchOptions),
           apiGetData<Record<string, NetworkData>>(`/labs/${requestedLab}/networks?include_hidden=true`, fetchOptions),
           apiGetData<TopologyLink[]>(`/labs/${requestedLab}/topology`, fetchOptions),
           // A transient background lookup failure must not erase existing links.
-          blocking ? links.catch(() => [] as Link[]) : links
+          blocking ? links.catch(() => [] as Link[]) : links,
+          wireless
         ]);
       }
-      const [meta, nodeData, networkData, topologyData, linksData] = await readSnapshot().catch((failure) => {
+      function wirelessRevisionMatches(
+        metaDoc: LabMeta,
+        wirelessDoc: Partial<WirelessSnapshot> | null
+      ): boolean {
+        return !(
+          wirelessDoc &&
+          typeof wirelessDoc.revision === 'number' &&
+          typeof metaDoc.revision === 'number' &&
+          wirelessDoc.revision !== metaDoc.revision
+        );
+      }
+      let [meta, nodeData, networkData, topologyData, linksData, wirelessData] = await readSnapshot().catch((failure) => {
         if (fetchOptions.suppressToast && isCurrent() &&
           (!(failure instanceof ApiError) || failure.statusCode >= 500)) return readSnapshot();
         throw failure;
       });
+      if (!wirelessRevisionMatches(meta, wirelessData)) {
+        const retried = await readSnapshot().catch(() => null);
+        if (retried) {
+          [meta, nodeData, networkData, topologyData, linksData, wirelessData] = retried;
+        }
+      }
       await canvasRef?.waitForNodeDrag();
       if (!isCurrent()) return;
       // A local mutation may have completed while this snapshot was in flight.
@@ -505,9 +540,23 @@
         meta.revision < $labState.revision
       ) return;
 
+      const consistentWireless = wirelessRevisionMatches(meta, wirelessData);
+      if (
+        wirelessData &&
+        typeof wirelessData.revision === 'number' &&
+        typeof meta.revision === 'number' &&
+        wirelessData.revision > meta.revision
+      ) {
+        // Metadata lagged behind the wireless read; schedule a clean follow-up snapshot.
+        wirelessSnapshotSynced = false;
+        void loadLab({ blocking: false, reconcileRuntime: false });
+        return;
+      }
+
       // Positions with a pending layout PUT survive the snapshot.
       labState.setLabId(labId);
       refreshFailureReported = false;
+      wirelessSnapshotSynced = wirelessData !== null && consistentWireless;
       labState.applySnapshot(
         {
           meta,
@@ -515,7 +564,12 @@
           networks: networkData,
           topology: topologyData ?? [],
           links: linksData ?? [],
-          defaults: { link_style: meta.defaults?.link_style ?? 'orthogonal' }
+          defaults: { link_style: meta.defaults?.link_style ?? 'orthogonal' },
+          ...(consistentWireless && wirelessData && Array.isArray(wirelessData.wireless_domains)
+            ? { wirelessDomains: wirelessData.wireless_domains }
+            : {}),
+          ...(consistentWireless && wirelessData?.available ? { wirelessAvailable: wirelessData.available } : {}),
+          ...(consistentWireless && wirelessData?.status ? { wirelessStatus: wirelessData.status } : {})
         },
         canvasRef ? canvasRef.pendingLayoutIds() : undefined
       );
@@ -540,13 +594,16 @@
       }
     } catch (e) {
       if (!isCurrent()) return;
+      wirelessSnapshotSynced = false;
       if (blocking) {
         error = e instanceof ApiError ? e.message : 'Unable to load the lab.';
-      } else if (reconcileRuntime) {
-        toastStore.push(e instanceof ApiError ? e.message : 'Unable to refresh the lab state.');
-      } else if (!refreshFailureReported) {
+      } else {
         refreshFailureReported = true;
-        toastStore.push('Could not refresh live lab changes. Use Refresh to reload the lab.', 'error');
+        if (reconcileRuntime) {
+          toastStore.push(e instanceof ApiError ? e.message : 'Unable to refresh the lab state.');
+        } else {
+          toastStore.push('Could not refresh live lab changes. Use Refresh to reload the lab.', 'error');
+        }
       }
     } finally {
       if (blocking && isCurrent()) {
@@ -562,6 +619,30 @@
     }
   }
 
+  async function refreshWirelessState() {
+    const requestedLab = labId;
+    const epoch = routeEpoch;
+    if (!requestedLab || isLabIndexRoute) return;
+    try {
+      const snapshot = await apiGetData<Partial<WirelessSnapshot>>(
+        `/labs/${requestedLab}/wireless`,
+        { suppressToast: true }
+      );
+      if (epoch !== routeEpoch || requestedLab !== labId) return;
+      if (
+        snapshot &&
+        typeof snapshot.revision === 'number' &&
+        typeof $labState.wirelessRevision === 'number' &&
+        snapshot.revision < $labState.wirelessRevision
+      ) {
+        return;
+      }
+      labState.setWirelessSnapshot(snapshot);
+    } catch {
+      // Best-effort background refresh; periodic poll or manual reload handles recovery.
+    }
+  }
+
   async function refreshLabFromCanvas(
     event?: CustomEvent<CanvasChangeDetail>
   ) {
@@ -572,6 +653,7 @@
 
     if (reason === 'node-start' && nodeId != null && node) {
       labState.upsertNode(nodeId, node);
+      void refreshWirelessState();
       return;
     }
 
@@ -583,6 +665,7 @@
     if ((reason === 'node-stop' || reason === 'node-wipe') && nodeId != null && node) {
       labState.upsertNode(nodeId, node);
       removeConsoleTabForNode(nodeId);
+      void refreshWirelessState();
       return;
     }
 
@@ -593,11 +676,13 @@
 
     if (reason === 'node-edit' && nodeId != null && node) {
       labState.upsertNode(nodeId, node);
+      void refreshWirelessState();
       return;
     }
 
     if (reason === 'node-delete' && nodeId != null) {
       removeConsoleTabForNode(nodeId);
+      void refreshWirelessState();
       return;
     }
 
@@ -613,9 +698,13 @@
       return;
     }
 
+    if (reason === 'node-create') {
+      void refreshWirelessState();
+      return;
+    }
+
     if (
       reason === 'topology' ||
-      reason === 'node-create' ||
       reason === 'network-create' ||
       reason === 'network-update' ||
       reason === 'network-delete'
@@ -1747,6 +1836,29 @@
             <span class="hidden md:inline">Snippets</span>
           </button>
         </div>
+        <button
+          type="button"
+          data-testid="open-wireless-domains"
+          aria-pressed={wirelessOpen}
+          aria-label="Wireless domains"
+          title="Wireless domains"
+          class={`${compactActionButtonClass} relative shrink-0 gap-1.5 self-center ${
+            wirelessOpen ? 'border-blue-500/60 bg-blue-500/15 text-[color:var(--fg-on-accent-soft)]' : ''
+          }`}
+          on:click={() => {
+            wirelessFocus = null;
+            wirelessOpen = !wirelessOpen;
+          }}
+        >
+          <Wifi class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          <span class="hidden md:inline">Wireless</span>
+          {#if wirelessDomainCount > 0}
+            <span class="rounded-full bg-gray-800 px-1.5 py-0.5 text-[9px] text-gray-200">{wirelessDomainCount}</span>
+          {/if}
+          {#if wirelessAttention}
+            <span class="h-1.5 w-1.5 rounded-full bg-red-400" aria-hidden="true"></span>
+          {/if}
+        </button>
         <div class="hidden shrink-0 items-center gap-2 md:flex">
           <div class="flex flex-col gap-1 rounded-xl border border-gray-800 bg-gray-950/70 px-3 py-2">
             <div class="text-[10px] uppercase tracking-[0.05em] text-gray-500">External console</div>
@@ -1915,6 +2027,13 @@
             on:console-maximize={(event) => handleConsoleMaximizeFromBar(event.detail.tabId)}
             on:changed={refreshLabFromCanvas}
             on:link-change={handleLinkChange}
+            on:open-wireless={({ detail }) => {
+              wirelessFocus = detail;
+              wirelessOpen = true;
+            }}
+            on:lock-change={({ detail }) => {
+              canvasLocked = detail.locked;
+            }}
             on:snapshot-needed={() => void loadLab({ blocking: false, reconcileRuntime: false })}
           />
           {/key}
@@ -1928,6 +2047,38 @@
           {/if}
         </SvelteFlowProvider>
       </div>
+
+      {#if wirelessOpen && !zenMode}
+        <div class="ml-3 shrink-0">
+          <WirelessDomains
+            {labId}
+            readOnly={canvasLocked || $labState.meta?.lock === true}
+            readOnlyReason={$labState.meta?.lock === true
+              ? 'This lab is locked.'
+              : 'The canvas is locked. Unlock it to change wireless domains.'}
+            focusNodeId={wirelessFocus?.nodeId ?? null}
+            focusEndpointId={wirelessFocus?.endpoint ?? null}
+            onClose={() => {
+              wirelessOpen = false;
+              wirelessFocus = null;
+            }}
+            onSelectNodes={(nodeIds) => canvasRef?.selectNodesById(nodeIds)}
+            onReloadLab={async () => {
+              const epoch = routeEpoch;
+              const targetLab = labId;
+              await loadLab({ blocking: false, reconcileRuntime: false });
+              if (
+                epoch !== routeEpoch ||
+                targetLab !== labId ||
+                refreshFailureReported ||
+                !wirelessSnapshotSynced
+              ) {
+                throw new Error('Unable to reload latest wireless state.');
+              }
+            }}
+          />
+        </div>
+      {/if}
 
       {#if assistantOpen && assistantStatus?.enabled}
         <aside

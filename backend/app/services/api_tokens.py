@@ -921,6 +921,7 @@ REST_PAT_ROUTES: dict[tuple[str, str], str | None] = {
         (
             _LAB,
             f"{_LAB}/topology",
+            f"{_LAB}/wireless",
             f"{_LAB}/auto-layout",
             f"{_LAB}/annotations",
             f"{_LAB}/node-catalog",
@@ -959,6 +960,7 @@ REST_PAT_ROUTES: dict[tuple[str, str], str | None] = {
         (
             f"{_LAB}/meta",
             f"{_LAB}/topology",
+            f"{_LAB}/wireless",
             f"{_LAB}/layout",
             _NODE,
             f"{_LAB}/networks/{{network_id}}",

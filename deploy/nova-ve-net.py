@@ -12,8 +12,7 @@ Authoritative spec: ``.omc/plans/network-runtime-wiring.md`` § US-201.
 
 The helper:
 
-* uses ``subprocess.run([...], shell=False)`` exclusively — argv is never
-  spliced into a shell string;
+* launches commands with argv lists and keeps the shell disabled;
 * validates every argv argument against a tight regex (kernel
   ``IFNAMSIZ=16`` → max 15 usable chars, plus argument-specific shape);
 * for verbs that take a *pid*, verifies pid ownership against the
@@ -32,6 +31,8 @@ Exit codes
 from __future__ import annotations
 
 import argparse
+import ctypes
+import ctypes.util
 import fcntl
 import hashlib
 import ipaddress
@@ -107,6 +108,18 @@ INSTANCE_ID_FILE = Path(
     os.environ.get("NOVA_VE_INSTANCE_ID_FILE")
     or Path(os.environ.get("NOVA_VE_INSTANCE_DIR", "/etc/nova-ve")) / "instance_id"
 )
+VWIFI_MEDIUM_BIN = os.environ.get("NOVA_VE_VWIFI_MEDIUM", "/opt/nova-ve/bin/vwifi-medium")
+WIFI_PYTHON_BIN = os.environ.get("NOVA_VE_WIFI_PYTHON_BIN", "/usr/bin/python3")
+# A trusted parent lets the service own its socket directory without replacing it.
+WIFI_RUN_ROOT = Path(os.environ.get("NOVA_VE_WIFI_RUN_ROOT", "/run/nova-ve/wifi"))
+NETNS_RUN_DIR = Path(os.environ.get("NOVA_VE_NETNS_RUN_DIR", "/run/netns"))
+WIFI_PROTOCOL = "nova-v1"
+WIFI_SOCKET_NAMES = {"air.sock", "air.ctl", "ctrl.sock"}
+WIFI_PYTHON_OPTIONS = ("-B", "-P", "-S")
+WIFI_WORKER_MODULE = "app.services.runtime.wifi_domain"
+WIFI_EXEC_PATH = "/opt/nova-ve/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+CLONE_NEWNET = 0x40000000
+NS_GET_NSTYPE = 0xB703
 
 # Lease file of a DHCP client daemon that has not learned an address yet.
 _OOB_LEASE_PENDING = {
@@ -168,6 +181,8 @@ RE_TAP_NAME = re.compile(r"^nve[a-f0-9]{4}d[0-9]{1,3}(i[0-9]{1,2}|mt)$")
 # An isolated management NIC uses ``m`` for its pair.
 RE_VETH_NAME = re.compile(r"^nve[a-f0-9]{4}d[1-9][0-9]{0,2}(i[0-9]{1,2}|mt|m)[hp]\Z")
 RE_OOB_NETNS = re.compile(r"^nve-([a-f0-9]{4})-d([1-9][0-9]{0,2})-oob\Z")
+RE_WIFI_DOMAIN_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+RE_WIFI_NETNS = re.compile(r"^nve-([a-f0-9]{4})-w([a-f0-9]{8})\Z")
 
 
 # Container netns interface name: ethN where N is 0-99
@@ -3830,6 +3845,625 @@ def cmd_oob_netns_cleanup(args: argparse.Namespace) -> int:
     return _cleanup_oob_objects(args.ns, args.bridge, args.host_veth)
 
 
+def _wifi_domain_identity(lab_id: str, domain_id: str) -> tuple[str, str, str]:
+    if not RE_SAFE_LAB_ID.fullmatch(lab_id) or lab_id in {".", ".."}:
+        raise _ValidationError("wifi_lab_id")
+    if not RE_WIFI_DOMAIN_ID.fullmatch(domain_id) or domain_id in {".", ".."}:
+        raise _ValidationError("wifi_domain_id")
+    instance_id = _get_instance_id()
+    if not instance_id:
+        raise _ValidationError("instance_id_unavailable")
+    lab_hash = hashlib.blake2b(f"{instance_id}:{lab_id}".encode("utf-8"), digest_size=2).hexdigest()
+    dom_hash = hashlib.blake2b(
+        f"{instance_id}:{lab_id}:{domain_id}".encode("utf-8"), digest_size=4
+    ).hexdigest()
+    return lab_hash, dom_hash, f"nve-{lab_hash}-w{dom_hash}"
+
+
+def _wifi_check_dir_chain(path: Path, *, create: bool = False, missing_ok: bool = False) -> bool:
+    if not path.is_absolute() or ".." in path.parts:
+        raise OSError(f"refusing untrusted directory path {path}")
+    for directory in (*reversed(path.parents), path):
+        if create and directory in (path.parent, path):
+            try:
+                directory.mkdir(mode=0o755)
+            except FileExistsError:
+                pass
+        try:
+            _check_trusted_dir(directory)
+        except OSError as exc:
+            if missing_ok and isinstance(exc.__cause__, FileNotFoundError):
+                return False
+            raise
+    return True
+
+
+def _trusted_executable(binary_path: str, *, label: str) -> Path:
+    found = shutil.which(binary_path, path=WIFI_EXEC_PATH)
+    if found is None:
+        raise OSError(f"{label} executable could not be found")
+    executable = Path(found).resolve(strict=True)
+    _wifi_check_dir_chain(executable.parent)
+    if not _wifi_executable_mode_is_trusted(executable.stat()):
+        raise OSError(f"{label} executable is not trusted")
+    return executable
+
+
+def _wifi_executable_mode_is_trusted(info: os.stat_result) -> bool:
+    return (
+        stat.S_ISREG(info.st_mode)
+        and info.st_uid == _TRUSTED_UID
+        and bool(info.st_mode & 0o111)
+        and not info.st_mode & 0o6022
+    )
+
+
+def _wifi_unprivileged_ids() -> tuple[int, int]:
+    if os.geteuid() != 0:
+        raise _ValidationError("wifi_helper_requires_root")
+
+    raw_uid = os.environ.get("SUDO_UID", "")
+    raw_gid = os.environ.get("SUDO_GID", "")
+    if raw_uid.isdecimal() and int(raw_uid) > 0:
+        try:
+            entry = pwd.getpwuid(int(raw_uid))
+        except KeyError as exc:
+            raise _ValidationError("wifi_unprivileged_owner_unavailable") from exc
+        gid = int(raw_gid) if raw_gid.isdecimal() else entry.pw_gid
+        if gid > 0:
+            return entry.pw_uid, gid
+        raise _ValidationError("wifi_unprivileged_owner_unavailable")
+
+    service_user = os.environ.get("NOVA_VE_SERVICE_USER") or os.environ.get("NOVA_VE_OWNER") or "nova-ve"
+    try:
+        entry = pwd.getpwnam(service_user)
+    except KeyError as exc:
+        raise _ValidationError("wifi_unprivileged_owner_unavailable") from exc
+    if entry.pw_uid <= 0 or entry.pw_gid <= 0:
+        raise _ValidationError("wifi_unprivileged_owner_unavailable")
+    return entry.pw_uid, entry.pw_gid
+
+
+def _wifi_backend_candidates() -> list[Path]:
+    candidates = []
+    env_dir = os.environ.get("NOVA_VE_WIFI_BACKEND_DIR", "").strip()
+    if env_dir:
+        candidates.append(Path(env_dir))
+
+    config = Path("/etc/nova-ve/backend.env")
+    if _wifi_check_dir_chain(config.parent, missing_ok=True):
+        try:
+            fd = os.open(config, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+        except FileNotFoundError:
+            fd = None
+        if fd is not None:
+            with os.fdopen(fd, encoding="utf-8", errors="replace") as handle:
+                info = os.fstat(handle.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_uid != _TRUSTED_UID or info.st_mode & 0o022:
+                    raise OSError(f"refusing untrusted WLAN configuration {config}")
+                if info.st_size > 131072:
+                    raise OSError(f"WLAN configuration is too large: {config}")
+                for line in handle.read(131072).splitlines():
+                    if line.startswith("NOVA_VE_REPO_DIR="):
+                        repo_dir = line.split("=", 1)[1].strip().strip("\"'")
+                        if repo_dir:
+                            candidates.append(Path(repo_dir) / "backend")
+
+    candidates.extend((
+        Path("/opt/nova-ve/agent/backend"),
+        Path("/var/lib/nova-ve/nova-ve-git/backend"),
+        Path(__file__).absolute().parents[1] / "backend",
+    ))
+    return candidates
+
+
+def _wifi_drop_privileges(libc: ctypes.CDLL, uid: int, gid: int) -> None:
+    if min(uid, gid) <= 0:
+        raise PermissionError("wireless children require a non-root service account")
+    os.setgroups([])
+    os.setgid(gid)
+    os.setuid(uid)
+    if os.getresuid() != (uid, uid, uid) or os.getresgid() != (gid, gid, gid):
+        raise PermissionError("wireless process could not drop privileges")
+    if libc.prctl(38, 1, 0, 0, 0) != 0:  # PR_SET_NO_NEW_PRIVS
+        raise OSError(ctypes.get_errno(), "wireless process could not set no_new_privs")
+
+
+def _wifi_probe_worker(python: Path, backend_dir: Path, uid: int, gid: int) -> None:
+    libc = ctypes.CDLL(None, use_errno=True)
+    # The service may control the checkout, so probing compiles sources without importing them.
+    probe = """\
+import os, stat, sys
+from pathlib import Path
+
+root = Path(sys.argv[1]) / "app" / "services" / "runtime"
+for name in (
+    "wifi_domain", "wifi_medium", "wifi_adapter", "wifi_frames", "wifi_wire",
+    "wifi_session", "wifi_wasm", "wifi_wasm_runner",
+):
+    source = root / (name + ".py")
+    with os.fdopen(os.open(source, os.O_RDONLY | os.O_NONBLOCK), "rb") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            sys.exit(1)
+        compile(handle.read(), str(source), "exec")
+"""
+    try:
+        proc = subprocess.run(
+            [str(python), "-I", *WIFI_PYTHON_OPTIONS, "-c", probe, str(backend_dir)],
+            cwd="/", env={"PATH": WIFI_EXEC_PATH},
+            preexec_fn=lambda: _wifi_drop_privileges(libc, uid, gid),
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=3, check=False,
+        )
+    except subprocess.SubprocessError as exc:
+        raise OSError(f"wireless worker check failed in {backend_dir}: {exc}") from exc
+    if proc.returncode != 0:
+        raise OSError(f"wireless worker sources are unavailable or invalid in {backend_dir}")
+
+
+def _wifi_prerequisites(uid: int, gid: int) -> tuple[Path, Path, Path, Path]:
+    if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
+        raise OSError("wireless runtime requires Linux PID descriptors")
+    os.close(os.pidfd_open(os.getpid()))
+    _wifi_check_dir_chain(WIFI_RUN_ROOT, missing_ok=True)
+    _wifi_check_dir_chain(NETNS_RUN_DIR, missing_ok=True)
+    ip = _trusted_executable(IP_BIN, label="ip")
+    if not Path(VWIFI_MEDIUM_BIN).is_absolute():
+        raise OSError("NOVA_VE_VWIFI_MEDIUM must be an absolute path")
+    medium = _trusted_executable(VWIFI_MEDIUM_BIN, label="vwifi-medium")
+    python = _trusted_executable(WIFI_PYTHON_BIN, label="python3")
+    libc = ctypes.CDLL(None, use_errno=True)
+    try:
+        version = subprocess.run(
+            [str(medium), "--nova-version"], cwd="/", env={"PATH": WIFI_EXEC_PATH},
+            preexec_fn=lambda: _wifi_drop_privileges(libc, uid, gid),
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=3, check=False,
+        )
+    except subprocess.SubprocessError as exc:
+        raise OSError(f"vwifi-medium version check failed: {exc}") from exc
+    if version.returncode != 0 or version.stdout.strip() != WIFI_PROTOCOL.encode("ascii"):
+        raise OSError(f"vwifi-medium must report {WIFI_PROTOCOL} with --nova-version")
+    failure = None
+    for backend_dir in dict.fromkeys(_wifi_backend_candidates()):
+        if not backend_dir.is_absolute() or ":" in os.fspath(backend_dir):
+            continue
+        try:
+            _wifi_probe_worker(python, backend_dir, uid, gid)
+        except OSError as exc:
+            failure = exc
+        else:
+            return ip, medium, python, backend_dir
+    raise OSError("no deployed backend provides the wireless worker") from failure
+
+
+def cmd_wifi_domain_capability(args: argparse.Namespace) -> int:
+    try:
+        _wifi_prerequisites(*_wifi_unprivileged_ids())
+    except OSError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    print(f"wifi-{WIFI_PROTOCOL}")
+    return 0
+
+
+def _wifi_open_ns(ns: str) -> int | None:
+    if not _wifi_check_dir_chain(NETNS_RUN_DIR, missing_ok=True):
+        return None
+    try:
+        fd = os.open(NETNS_RUN_DIR / ns, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    try:
+        if fcntl.ioctl(fd, NS_GET_NSTYPE) != CLONE_NEWNET:
+            raise OSError(f"wireless namespace {ns} is not a network namespace")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _wifi_verify_loopback_only(ns: str, ip: Path) -> None:
+    proc = _run_capture([str(ip), "-n", ns, "-j", "link", "show"])
+    if proc.returncode != 0:
+        raise OSError(proc.stderr or f"failed to inspect links in netns {ns}")
+    try:
+        links = json.loads(proc.stdout or "[]")
+    except ValueError as exc:
+        raise OSError(f"invalid link listing in wireless netns {ns}") from exc
+    if not isinstance(links, list):
+        raise OSError(f"invalid link listing in wireless netns {ns}")
+
+    has_lo = False
+    for entry in links:
+        if not isinstance(entry, dict) or not isinstance(entry.get("flags"), list):
+            raise OSError(f"invalid link listing in wireless netns {ns}")
+        name = str(entry.get("ifname") or "")
+        flags = entry["flags"]
+        if name == "lo":
+            if "UP" not in flags:
+                raise OSError(f"loopback is not up in wireless netns {ns}")
+            has_lo = True
+            continue
+        # Allow kernel-auto-created dormant tunnel stubs (e.g. sit0/tunl0) only when down and addressless.
+        if "UP" in flags or entry.get("link_type") not in ("sit", "ipip", "gre", "tunnel6"):
+            raise OSError(f"wireless netns {ns} has unexpected interface {name!r}")
+    if not has_lo:
+        raise OSError(f"wireless netns {ns} has no loopback interface")
+
+    addr_proc = _run_capture([str(ip), "-n", ns, "-j", "addr", "show"])
+    if addr_proc.returncode != 0:
+        raise OSError(addr_proc.stderr or f"failed to inspect addresses in netns {ns}")
+    try:
+        addr_ifaces = json.loads(addr_proc.stdout or "[]")
+    except ValueError as exc:
+        raise OSError(f"invalid address listing in wireless netns {ns}") from exc
+    if not isinstance(addr_ifaces, list):
+        raise OSError(f"invalid address listing in wireless netns {ns}")
+    for entry in addr_ifaces:
+        if not isinstance(entry, dict):
+            raise OSError(f"invalid address listing in wireless netns {ns}")
+        ifname = str(entry.get("ifname") or "")
+        addresses = entry.get("addr_info")
+        if not isinstance(addresses, list):
+            raise OSError(f"invalid address listing in wireless netns {ns}")
+        for address in addresses:
+            if not isinstance(address, dict) or not isinstance(address.get("local"), str):
+                raise OSError(f"invalid address listing in wireless netns {ns}")
+            local = address["local"]
+            try:
+                loopback = ipaddress.ip_address(local).is_loopback
+            except ValueError as exc:
+                raise OSError(f"invalid address in wireless netns {ns}: {local!r}") from exc
+            if ifname != "lo" or not loopback:
+                raise OSError(f"wireless netns {ns} has non-loopback address {local!r} on {ifname!r}")
+
+
+def _spawn_in_wifi_netns(
+    ns_fd: int, *, argv: list[str], env: dict[str, str], uid: int, gid: int,
+) -> subprocess.Popen[bytes]:
+    libc = ctypes.CDLL(None, use_errno=True)
+
+    def enter() -> None:
+        if libc.setns(ns_fd, CLONE_NEWNET) != 0:
+            raise OSError(ctypes.get_errno(), "could not enter wireless network namespace")
+        os.close(ns_fd)
+        _wifi_drop_privileges(libc, uid, gid)
+
+    return subprocess.Popen(
+        argv, env=env, cwd="/", start_new_session=True, preexec_fn=enter,
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+
+
+def _wifi_process_start_ticks(entry: Path) -> int:
+    # The comm field can contain whitespace and parentheses; the suffix starts at field 3.
+    fields = (entry / "stat").read_bytes().rpartition(b")")[2].split()
+    if len(fields) < 20 or not fields[19].isdigit():
+        raise OSError(f"wireless process {entry.name} start time could not be read")
+    return int(fields[19])
+
+
+def _wifi_read_record(ns: str) -> dict | None:
+    try:
+        fd = os.open(WIFI_RUN_ROOT / f"{ns}.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, encoding="utf-8") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != _TRUSTED_UID or info.st_mode & 0o022:
+            raise OSError(f"untrusted wireless ownership record for {ns}")
+        if info.st_size > 16384:
+            raise OSError(f"wireless ownership record for {ns} is too large")
+        try:
+            record = json.load(handle)
+        except ValueError as exc:
+            raise OSError(f"invalid wireless ownership record for {ns}") from exc
+    if isinstance(record, dict) and record.get("protocol") != WIFI_PROTOCOL:
+        raise OSError(f"unsupported wireless ownership record protocol for {ns}; refusing takeover")
+    if (
+        not isinstance(record, dict)
+        or not all(isinstance(record.get(key), str) for key in ("lab_id", "domain_id"))
+        or not all(type(record.get(key)) is int for key in ("uid", "gid"))
+        or not isinstance(record.get("netns"), list)
+        or len(record["netns"]) != 2
+        or not all(type(value) is int for value in record["netns"])
+        or not isinstance(record.get("processes"), dict)
+        or len(record["processes"]) > 2
+    ):
+        raise OSError(f"invalid wireless ownership record for {ns}")
+    for pid, identity in record["processes"].items():
+        argv = identity.get("argv") if isinstance(identity, dict) else None
+        if (
+            not pid.isascii()
+            or not pid.isdigit()
+            or not isinstance(identity, dict)
+            or type(identity.get("start_ticks")) is not int
+            or identity["start_ticks"] < 0
+            or not isinstance(argv, list)
+            or not argv
+            or not all(isinstance(arg, str) and "\0" not in arg for arg in argv)
+            or not Path(argv[0]).is_absolute()
+        ):
+            raise OSError(f"invalid wireless command in ownership record for {ns}")
+    return record
+
+
+def _wifi_verify_process(entry: Path, ns_info: os.stat_result, record: dict) -> None:
+    if not os.path.samestat(ns_info, (entry / "ns" / "net").stat()):
+        raise OSError(f"wireless process {entry.name} changed namespace")
+    identity = record["processes"].get(entry.name)
+    if identity is None or _wifi_process_start_ticks(entry) != identity["start_ticks"]:
+        raise OSError(f"wireless process {entry.name} does not match its launch identity")
+    with (entry / "status").open("rb") as handle:
+        status = handle.read(16385)
+    if len(status) > 16384:
+        raise OSError(f"wireless process {entry.name} credentials could not be verified")
+    lines = status.splitlines()
+    for prefix, key in ((b"Uid:", "uid"), (b"Gid:", "gid")):
+        ids = [line[4:].split() for line in lines if line.startswith(prefix)]
+        if ids != [[str(record[key]).encode("ascii")] * 4]:
+            raise OSError(f"wireless process {entry.name} has unexpected credentials")
+    exe = entry / "exe"
+    resolved = os.readlink(exe).removesuffix(" (deleted)")
+    if not _wifi_executable_mode_is_trusted(exe.stat()):
+        raise OSError(f"wireless process {entry.name} executable could not be verified")
+    with (entry / "cmdline").open("rb") as handle:
+        data = handle.read(16385)
+    argv = identity["argv"]
+    if resolved != argv[0] or data != b"\0".join(map(os.fsencode, argv)) + b"\0":
+        raise OSError(f"wireless process {entry.name} has unexpected executable or arguments")
+
+
+def _wifi_stop_netns_processes(ns: str, ns_info: os.stat_result, record: dict) -> None:
+    if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
+        raise OSError("wireless runtime requires Linux PID descriptors")
+    with ExitStack() as handles:
+        def verify_live(entry: Path, pidfd: int) -> bool:
+            if _dnsmasq_pidfd_exited(pidfd):
+                return False
+            try:
+                _wifi_verify_process(entry, ns_info, record)
+            except OSError:
+                if _dnsmasq_pidfd_exited(pidfd):
+                    return False
+                raise
+            return True
+
+        def candidates() -> list[tuple[Path, int]]:
+            processes = []
+            for entry in PROC_ROOT.iterdir():
+                if not entry.name.isascii() or not entry.name.isdigit():
+                    continue
+                try:
+                    current = (entry / "ns" / "net").stat()
+                except FileNotFoundError:
+                    # Exited tasks and kernel threads have no network namespace entry.
+                    continue
+                if not os.path.samestat(ns_info, current):
+                    continue
+                try:
+                    pidfd = os.pidfd_open(int(entry.name))
+                except ProcessLookupError:
+                    continue
+                handles.callback(os.close, pidfd)
+                if verify_live(entry, pidfd):
+                    processes.append((entry, pidfd))
+            return processes
+
+        processes = candidates()
+        for sig, attempts in ((signal.SIGTERM, 40), (signal.SIGKILL, 20)):
+            live = [pidfd for entry, pidfd in processes if verify_live(entry, pidfd)]
+            if not live:
+                break
+            for pidfd in live:
+                try:
+                    signal.pidfd_send_signal(pidfd, sig)
+                except ProcessLookupError:
+                    # The pinned process exited between verification and the signal.
+                    continue
+            for _ in range(attempts):
+                if all(_dnsmasq_pidfd_exited(pidfd) for pidfd in live):
+                    break
+                time.sleep(0.05)
+        if any(not _dnsmasq_pidfd_exited(pidfd) for _, pidfd in processes) or candidates():
+            raise OSError(f"wireless namespace {ns} still has live processes")
+
+
+def _wifi_remove_socket_dir(ns: str, uid: int, gid: int) -> None:
+    directory = WIFI_RUN_ROOT / ns
+    try:
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != uid or info.st_gid != gid or stat.S_IMODE(info.st_mode) != 0o700:
+            raise OSError(f"untrusted wireless socket directory for {ns}")
+        libc = ctypes.CDLL(None, use_errno=True)
+        child = os.fork()
+        if child == 0:
+            result = 1
+            try:
+                _wifi_drop_privileges(libc, uid, gid)
+                entries = os.listdir(fd)
+                for name in entries:
+                    info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                    if name not in WIFI_SOCKET_NAMES or info.st_uid != uid or not stat.S_ISSOCK(info.st_mode):
+                        raise OSError(f"unexpected wireless socket directory entry {name!r} for {ns}")
+                for name in entries:
+                    os.unlink(name, dir_fd=fd)
+                result = 0
+            except OSError as exc:
+                os.write(2, f"{exc}\n".encode())
+            finally:
+                os._exit(result)
+        if os.waitpid(child, 0)[1] != 0:
+            raise OSError(f"could not remove wireless sockets for {ns}")
+    finally:
+        os.close(fd)
+    directory.rmdir()
+
+
+def _wifi_delete_ns(ns: str, expected: os.stat_result, ip: Path) -> None:
+    current = _wifi_open_ns(ns)
+    if current is None:
+        raise OSError(f"wireless namespace {ns} disappeared during cleanup")
+    try:
+        if not os.path.samestat(expected, os.fstat(current)):
+            raise OSError(f"wireless namespace {ns} changed during cleanup")
+        proc = _run_capture([str(ip), "netns", "del", ns])
+        if proc.returncode != 0:
+            raise OSError(proc.stderr.strip() or f"ip netns del {ns} failed")
+    finally:
+        os.close(current)
+
+
+def _cleanup_wifi_netns(ns: str, owner: tuple[int, int], domain: tuple[str, str] | None, *, ip: Path) -> None:
+    record = _wifi_read_record(ns)
+    ns_fd = _wifi_open_ns(ns)
+    if ns_fd is None:
+        if record is not None or os.path.lexists(WIFI_RUN_ROOT / ns):
+            raise OSError(f"wireless namespace {ns} is missing; ownership cannot be verified")
+        return
+    try:
+        ns_info = os.fstat(ns_fd)
+        if (
+            record is None
+            or [ns_info.st_dev, ns_info.st_ino] != record["netns"]
+            or (record["uid"], record["gid"]) != owner
+            or (domain is not None and (record["lab_id"], record["domain_id"]) != domain)
+        ):
+            raise OSError(f"ownership of wireless namespace {ns} cannot be verified")
+        _wifi_stop_netns_processes(ns, ns_info, record)
+        _wifi_remove_socket_dir(ns, *owner)
+        _wifi_delete_ns(ns, ns_info, ip)
+        (WIFI_RUN_ROOT / f"{ns}.json").unlink()
+    finally:
+        os.close(ns_fd)
+
+
+def cmd_wifi_domain_start(args: argparse.Namespace) -> int:
+    _, _, ns = _wifi_domain_identity(args.lab_id, args.domain_id)
+    owner = _wifi_unprivileged_ids()
+    uid, gid = owner
+    domain = (args.lab_id, args.domain_id)
+    try:
+        ip, medium, python, backend_dir = _wifi_prerequisites(*owner)
+        _wifi_check_dir_chain(WIFI_RUN_ROOT, create=True)
+        with _root_lock(WIFI_RUN_ROOT / ".lock"):
+            _cleanup_wifi_netns(ns, owner, domain, ip=ip)
+            if _run([str(ip), "netns", "add", ns]) != 0:
+                return 1
+            created_fd = _wifi_open_ns(ns)
+            if created_fd is None:
+                raise OSError(f"created wireless namespace {ns} cannot be opened")
+            try:
+                info = os.fstat(created_fd)
+                directory = WIFI_RUN_ROOT / ns
+                record_path = WIFI_RUN_ROOT / f"{ns}.json"
+                ctrl_sock = str(directory / "ctrl.sock")
+                medium_argv = [str(medium), str(directory / "air.sock"), "-c", str(directory / "air.ctl")]
+                processes: dict[str, dict] = {}
+                record = {
+                    "protocol": WIFI_PROTOCOL, "lab_id": args.lab_id, "domain_id": args.domain_id,
+                    "uid": uid, "gid": gid, "netns": [info.st_dev, info.st_ino],
+                    "processes": processes,
+                }
+
+                def launch(argv: list[str], env: dict[str, str]) -> int:
+                    child = _spawn_in_wifi_netns(created_fd, argv=argv, env=env, uid=uid, gid=gid)
+                    pid = str(child.pid)
+                    try:
+                        processes[pid] = {"argv": argv, "start_ticks": _wifi_process_start_ticks(PROC_ROOT / pid)}
+                        _write_private_file(record_path, json.dumps(record), root=WIFI_RUN_ROOT)
+                    except OSError as exc:
+                        # This helper still owns the unreaped child; recovery has no durable identity for it.
+                        try:
+                            child.terminate()
+                            try:
+                                child.wait(timeout=2)
+                            except subprocess.TimeoutExpired:
+                                child.kill()
+                                child.wait(timeout=1)
+                        except (OSError, subprocess.SubprocessError) as cleanup:
+                            raise OSError(f"{exc}; could not stop unrecorded wireless child {pid}: {cleanup}") from cleanup
+                        raise
+                    return child.pid
+
+                try:
+                    _write_private_file(record_path, json.dumps(record), root=WIFI_RUN_ROOT)
+                except OSError as exc:
+                    try:
+                        _wifi_delete_ns(ns, info, ip)
+                    except OSError as cleanup:
+                        raise OSError(f"{exc}; wireless rollback could not complete: {cleanup}") from cleanup
+                    raise
+                try:
+                    directory.mkdir(mode=0o700)
+                    try:
+                        dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                        try:
+                            os.fchmod(dir_fd, 0o700)
+                            os.fchown(dir_fd, uid, gid)
+                        finally:
+                            os.close(dir_fd)
+                    except OSError:
+                        directory.rmdir()
+                        raise
+                    if _run([str(ip), "-n", ns, "link", "set", "lo", "up"]) != 0:
+                        raise OSError(f"could not bring up loopback in wireless namespace {ns}")
+                    _wifi_verify_loopback_only(ns, ip)
+                    server_pid = launch(medium_argv, {"PATH": WIFI_EXEC_PATH})
+                    worker_argv = [
+                        str(python), *WIFI_PYTHON_OPTIONS, "-m", WIFI_WORKER_MODULE, "--worker", "--ns", ns,
+                        "--lab-id", args.lab_id, "--domain-id", args.domain_id, "--ctrl-sock", ctrl_sock,
+                        "--server-pid", str(server_pid),
+                    ]
+                    worker_pid = launch(worker_argv, {"PATH": WIFI_EXEC_PATH, "PYTHONPATH": str(backend_dir)})
+                except (OSError, subprocess.SubprocessError) as exc:
+                    try:
+                        _cleanup_wifi_netns(ns, owner, domain, ip=ip)
+                    except OSError as cleanup:
+                        raise OSError(f"{exc}; wireless rollback could not complete: {cleanup}") from cleanup
+                    raise
+            finally:
+                os.close(created_fd)
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+
+    print(json.dumps({"ns": ns, "server_pid": server_pid, "worker_pid": worker_pid, "ctrl_sock": ctrl_sock}))
+    return 0
+
+
+def cmd_wifi_domain_stop(args: argparse.Namespace) -> int:
+    _, _, ns = _wifi_domain_identity(args.lab_id, args.domain_id)
+    return _wifi_cleanup_command(ns, (args.lab_id, args.domain_id))
+
+
+def cmd_wifi_netns_cleanup(args: argparse.Namespace) -> int:
+    _check_regex(args.ns, RE_WIFI_NETNS, "wifi_netns")
+    return _wifi_cleanup_command(args.ns)
+
+
+def _wifi_cleanup_command(ns: str, domain: tuple[str, str] | None = None) -> int:
+    try:
+        owner = _wifi_unprivileged_ids()
+        if not _wifi_check_dir_chain(WIFI_RUN_ROOT, missing_ok=True):
+            fd = _wifi_open_ns(ns)
+            if fd is None:
+                return 0
+            os.close(fd)
+            raise OSError(f"ownership of wireless namespace {ns} cannot be verified")
+        with _root_lock(WIFI_RUN_ROOT / ".lock"):
+            _cleanup_wifi_netns(ns, owner, domain, ip=_trusted_executable(IP_BIN, label="ip"))
+    except OSError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    return 0
+
+
 def _validate_netns_proxy_target(ns: str, target_ip: str) -> str:
     """Return ``target_ip`` when the host end of namespace ``ns`` can route to it."""
     target = _validate_oob_unicast_ipv4(target_ip, label="target_ip")
@@ -4115,6 +4749,10 @@ VERB_TABLE: Mapping[str, Callable[[argparse.Namespace], int]] = {
     "overlay-remove": cmd_overlay_remove,
     "oob-netns-setup": cmd_oob_netns_setup,
     "oob-netns-cleanup": cmd_oob_netns_cleanup,
+    "wifi-domain-capability": cmd_wifi_domain_capability,
+    "wifi-domain-start": cmd_wifi_domain_start,
+    "wifi-domain-stop": cmd_wifi_domain_stop,
+    "wifi-netns-cleanup": cmd_wifi_netns_cleanup,
     "console-proxy-start": cmd_console_proxy_start,
     "console-proxy-stop": cmd_console_proxy_stop,
     "qemu-process-signal": cmd_qemu_process_signal,
@@ -4293,6 +4931,27 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("ns")
     p.add_argument("bridge")
     p.add_argument("host_veth")
+
+    sub.add_parser("wifi-domain-capability", help="check installed wireless runtime prerequisites")
+    p = sub.add_parser(
+        "wifi-domain-start",
+        help="start a loopback-only network namespace, vwifi-medium and an unprivileged domain worker",
+    )
+    p.add_argument("lab_id")
+    p.add_argument("domain_id")
+
+    p = sub.add_parser(
+        "wifi-domain-stop",
+        help="stop the domain worker and vwifi-medium, then remove their network namespace",
+    )
+    p.add_argument("lab_id")
+    p.add_argument("domain_id")
+
+    p = sub.add_parser(
+        "wifi-netns-cleanup",
+        help="clean up an orphan wireless netns by validated namespace name",
+    )
+    p.add_argument("ns")
 
 
     p = sub.add_parser(

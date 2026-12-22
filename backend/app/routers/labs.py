@@ -64,7 +64,7 @@ from app.services.console_recording import (
     recording_lab_id,
 )
 from app.services.docker_image_service import DockerImageError
-from app.services import audit_service, console_logins
+from app.services import audit_service, console_logins, wireless
 from app.services.html5_service import Html5SessionError, Html5SessionService, terminal_color_scheme
 from app.services.lab_annotations import read_annotations
 from app.services.lab_lock import LabLockTimeout, lab_lock_async
@@ -1270,6 +1270,17 @@ async def update_topology(
                             patched_networks.setdefault(str(network_id), {})[field] = network.get(field)
                             network[field] = value
 
+        if "topology" in data and not data.get("links"):
+            from app.services.lab_service import _legacy_topology_to_links
+
+            data["links"] = _legacy_topology_to_links(data)
+
+        try:
+            if data.get("wireless_domains") is not None:
+                await asyncio.to_thread(wireless.validate_domains_if_present, data)
+        except ValueError as exc:
+            return JSONResponse(status_code=422, content={"code": 422, "status": "fail", "message": str(exc)})
+
         lab.save()
 
         # Issue #174 follow-up: bridge the legacy PUT /topology bypass that
@@ -2353,6 +2364,9 @@ async def update_node(
             "message": str(e),
         }
 
+    sync_snapshot: dict[str, Any] | None = None
+    sync_revision = 0
+
     # #328: validate and apply the edit against the file as it is under the lock.
     async with _locked_lab(scoped_path) as (lab, error):
         if error is not None:
@@ -2460,7 +2474,24 @@ async def update_node(
         if node.get("type") != "dynamips" or "ethernet" in updates or naming_changed:
             node["interfaces"] = _resize_node_interfaces(node, rename_existing=naming_changed)
         _apply_first_mac_edit(before, node)
-        lab.save()
+        if "ethernet" in updates or "placement_host_id" in updates or "extras" in updates or "image" in updates:
+            try:
+                if data.get("wireless_domains") is not None:
+                    await asyncio.to_thread(wireless.validate_domains_if_present, data)
+            except ValueError as exc:
+                return {"code": 409, "status": "fail", "reason": "wireless_conflict", "message": str(exc)}
+        saved_revision = lab.save()
+        if (node.get("left"), node.get("top")) != (before.get("left"), before.get("top")):
+            sync_req = wireless.distance_sync_snapshot(
+                {"nodes": {str(node_id): before}},
+                data,
+                int(saved_revision or _lab_revision(data)),
+            )
+            if sync_req is not None:
+                sync_snapshot, sync_revision = sync_req
+
+    if sync_snapshot is not None:
+        await wireless.sync_runtime(sync_snapshot, sync_revision)
 
     await ws_hub.publish(lab.path, "node_updated", {"node_id": node_id, "revision": lab.revision})
 
@@ -2633,11 +2664,14 @@ async def delete_node(
                         )
                     )
                 ]
+                removed_wireless = wireless.remove_node_memberships(data, node_id)
                 lab.save()
     except ClusterError as exc:
         return exc.envelope()
 
     await asyncio.to_thread(_forget_console_credentials, lab_id, [nodes[str(node_id)]])
+    if removed_wireless:
+        await asyncio.to_thread(wireless.forget_node_secrets, lab_id, node_id, removed_wireless)
     await ws_hub.publish(lab.path, "node_deleted", {"node_id": node_id, "revision": lab.revision})
     await audit_service.record("node.delete", actor=current_user.username, **audit_context)
     return {
@@ -4681,6 +4715,224 @@ def _layout_validate_and_collect_forbidden(body: dict) -> list[str]:
     return unique
 
 
+@router.get("/{lab_path:path}/wireless", dependencies=[LAB_ACCESS], summary="Get wireless domains and runtime status")
+async def get_wireless(
+    lab_path: str,
+    current_user: UserRead = Depends(get_current_user),
+):
+    try:
+        scoped_path = _existing_lab_path(lab_path)
+        data = _read_lab_data(scoped_path)
+    except LegacyLabSchemaError as exc:
+        return _legacy_schema_response(exc)
+    except FileNotFoundError:
+        return {"code": 404, "status": "fail", "message": "Lab does not exist (60038)."}
+    except PermissionError as e:
+        return {"code": 403, "status": "fail", "message": str(e)}
+
+    domains = wireless.sanitize_domains(data.get("wireless_domains"))
+    available, status = await asyncio.gather(
+        asyncio.to_thread(wireless.available_endpoints, data),
+        asyncio.to_thread(wireless.runtime_status, data),
+    )
+    return {
+        "code": 200,
+        "status": "success",
+        "message": "Wireless domains loaded.",
+        "data": {
+            "wireless_domains": domains,
+            "revision": _lab_revision(data),
+            "available": available,
+            "status": status,
+        },
+    }
+
+
+def _wireless_validation_error(message: str) -> JSONResponse:
+    return JSONResponse(
+        status_code=422,
+        content={"code": 422, "status": "fail", "reason": "invalid_wireless_domains", "message": message},
+    )
+
+
+@router.put("/{lab_path:path}/wireless", dependencies=[LAB_ACCESS], summary="Update wireless domains")
+async def put_wireless(
+    lab_path: str,
+    request: Request,
+    body: dict = Body(...),
+    current_user: UserRead = Depends(get_current_user),
+):
+    try:
+        scoped_path = _existing_lab_path(lab_path)
+    except PermissionError as e:
+        return {"code": 403, "status": "fail", "message": str(e)}
+
+    if not isinstance(body, dict) or not isinstance(body.get("wireless_domains"), list):
+        return _wireless_validation_error("wireless_domains must be a list.")
+
+    normalized = _normalize_relative_lab_path(scoped_path)
+    raw_domains = body["wireless_domains"]
+
+    should_sync = False
+    sync_snapshot: dict[str, Any] | None = None
+    sync_revision = 0
+    changed = False
+    cancelled = False
+    lab_id = ""
+
+    async with _locked_lab(normalized) as (lab, error):
+        if error is not None:
+            return error
+        data = lab.data
+        expected_lab_id = request.headers.get("x-nova-lab-id")
+        if expected_lab_id is not None and expected_lab_id != str(data.get("id") or ""):
+            return JSONResponse(status_code=412, content={
+                "code": 412, "status": "fail", "reason": "lab_identity_changed",
+                "message": "A different lab now occupies this path.",
+            })
+
+        mismatch = _if_match_mismatch(request, data)
+        if mismatch is not None:
+            return JSONResponse(
+                status_code=412,
+                content={
+                    "code": 412,
+                    "status": "fail",
+                    "reason": "stale_revision",
+                    "message": "Lab changed elsewhere; reload and re-apply (stale revision).",
+                    "revision": mismatch,
+                },
+            )
+
+        endpoints_by_node: dict[int, dict[str, dict[str, Any]]] = {}
+        try:
+            validated = await asyncio.to_thread(
+                wireless.validate_domains, data, raw_domains, endpoints_by_node=endpoints_by_node,
+            )
+        except ValueError as exc:
+            return _wireless_validation_error(str(exc))
+
+        old_domains = wireless.sanitize_domains(data.get("wireless_domains"))
+        non_empty = wireless.non_empty_deleted_domains(old_domains, validated)
+        if non_empty:
+            label = non_empty[0].get("name") or non_empty[0].get("id")
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "code": 409,
+                    "status": "fail",
+                    "reason": "domain_not_empty",
+                    "message": f"Domain {label!r} still has members; remove its members before deleting it.",
+                },
+            )
+
+        lab_id = str(data.get("id") or "").strip()
+        for nid in sorted(wireless.membership_changed_nodes(old_domains, validated, raw_domains)):
+            if _node_is_running(data, nid) or (lab_id and cluster_service.is_starting(lab_id, nid)):
+                node_name = ((data.get("nodes") or {}).get(str(nid)) or {}).get("name", nid)
+                return JSONResponse(
+                    status_code=409,
+                    content={
+                        "code": 409,
+                        "status": "fail",
+                        "reason": "node_running",
+                        "node_id": nid,
+                        "message": (
+                            f"Stop node {node_name!r} ({nid}) before changing its wireless "
+                            "domain membership or radio configuration."
+                        ),
+                    },
+                )
+
+        try:
+            vault_changes, previous_secrets = await asyncio.to_thread(
+                wireless.prepare_vault_changes, lab_id, old_domains, validated, raw_domains,
+                endpoints_by_node=endpoints_by_node,
+            )
+        except ValueError as exc:
+            return _wireless_validation_error(str(exc))
+        submitted_psk = any(
+            isinstance(member, dict) and (member.get("psk") is not None or member.get("clear_psk") is True)
+            for domain in raw_domains
+            if isinstance(domain, dict)
+            for member in domain.get("members") or []
+        )
+        if submitted_psk or vault_changes:
+            from app.request_context import current_credential
+
+            if current_credential():
+                return JSONResponse(
+                    status_code=403,
+                    content={
+                        "code": 403,
+                        "status": "fail",
+                        "reason": "session_required",
+                        "message": "Wireless PSK credentials are managed by a signed-in user; a personal access token cannot change them.",
+                    },
+                )
+
+        def _persist_wireless() -> int | None:
+            applied = wireless.commit_vault_changes(lab_id, vault_changes, previous_secrets)
+            try:
+                data["wireless_domains"] = validated
+                data.pop("topology", None)
+                return lab.save()
+            except BaseException:
+                if applied:
+                    wireless.rollback_vault_changes(lab_id, applied, previous_secrets)
+                raise
+
+        saved_revision, cancelled = await run_mutation(_persist_wireless)
+
+        changed = old_domains != validated
+        should_sync = bool(old_domains or validated) and changed
+        sync_snapshot = copy.deepcopy(data)
+        sync_revision = int(saved_revision or _lab_revision(data))
+
+    async def _post_commit() -> dict[str, Any]:
+        if should_sync and sync_snapshot is not None:
+            current_status = await wireless.sync_runtime(sync_snapshot, sync_revision)
+        else:
+            current_status = await asyncio.to_thread(wireless.runtime_status, sync_snapshot)
+        await ws_hub.publish(
+            normalized,
+            "wireless_updated",
+            {
+                "wireless_domains": validated,
+                "revision": lab.revision,
+                "status": current_status,
+            },
+            rev=lab_id,
+            identity=lab_id or None,
+        )
+        if changed:
+            await audit_service.record(
+                "wireless.update",
+                actor=current_user.username,
+                target_type="lab",
+                target_id=lab.path,
+                lab_path=lab.path,
+                detail={"domain_count": len(validated)},
+            )
+        return current_status
+
+    status = await notify_after_mutation(_post_commit(), cancelled)
+    available = await asyncio.to_thread(wireless.available_endpoints, sync_snapshot)
+
+    return {
+        "code": 200,
+        "status": "success",
+        "message": "Wireless domains updated successfully.",
+        "revision": lab.revision,
+        "data": {
+            "wireless_domains": validated,
+            "revision": lab.revision,
+            "available": available,
+            "status": status,
+        },
+    }
+
+
 @router.put(
     "/{lab_path:path}/layout",
     dependencies=[LAB_ACCESS],
@@ -4718,11 +4970,15 @@ async def put_layout(
 
     affected_nodes: list[int] = []
     affected_networks: list[int] = []
+    sync_snapshot: dict[str, Any] | None = None
+    sync_revision = 0
+    lab_id = ""
 
     async with _locked_lab(normalized) as (lab, error):
         if error is not None:
             return error
         data = lab.data
+        lab_id = str(data.get("id") or "").strip()
         expected_lab_id = request.headers.get("x-nova-lab-id")
         if expected_lab_id is not None and expected_lab_id != str(data.get("id") or ""):
             return JSONResponse(status_code=412, content={
@@ -4743,6 +4999,22 @@ async def put_layout(
                     "revision": mismatch,
                 },
             )
+
+        distance_nodes = {
+            member["node_id"]
+            for domain in data.get("wireless_domains") or []
+            if isinstance(domain, dict) and domain.get("mode") == "distance"
+            for member in domain.get("members") or []
+            if isinstance(member, dict) and isinstance(member.get("node_id"), int)
+        }
+        old_positions = {
+            nid: ((data.get("nodes") or {}).get(str(nid)) or {}).get("left")
+            for nid in distance_nodes
+        }
+        old_tops = {
+            nid: ((data.get("nodes") or {}).get(str(nid)) or {}).get("top")
+            for nid in distance_nodes
+        }
 
         for node_entry in body.get("nodes", []) or []:
             node_id = node_entry.get("id")
@@ -4777,16 +5049,46 @@ async def put_layout(
             data["defaults"] = {**(data.get("defaults") or {}), **body["defaults"]}
 
         data.pop("topology", None)
-        lab.save()
+        saved_revision = lab.save()
 
+        sync_req = wireless.distance_sync_snapshot(
+            {
+                "nodes": {
+                    str(nid): {"left": old_positions[nid], "top": old_tops[nid]}
+                    for nid in distance_nodes
+                }
+            },
+            data,
+            int(saved_revision or _lab_revision(data)),
+        )
+        if sync_req is not None:
+            sync_snapshot, sync_revision = sync_req
+
+    sync_status: dict[str, Any] | None = None
+    if sync_snapshot is not None:
+        sync_status = await wireless.sync_runtime(sync_snapshot, sync_revision)
+
+    ws_payload: dict[str, Any] = {
+        "node_ids": affected_nodes,
+        "network_ids": affected_networks,
+        "revision": lab.revision,
+    }
+    if sync_status is not None:
+        ws_payload["wireless_status"] = sync_status
     await ws_hub.publish(
         normalized,
         "layout_updated",
-        {
-            "node_ids": affected_nodes,
-            "network_ids": affected_networks,
-        },
+        ws_payload,
+        rev=lab_id,
+        identity=lab_id or None,
     )
+
+    response_data: dict[str, Any] = {
+        "node_ids": affected_nodes,
+        "network_ids": affected_networks,
+    }
+    if sync_status is not None:
+        response_data["wireless_status"] = sync_status
 
     return {
         "code": 200,
@@ -4795,10 +5097,7 @@ async def put_layout(
         # #245: post-write revision so the client can update its cached
         # token without a re-GET.
         "revision": lab.revision,
-        "data": {
-            "node_ids": affected_nodes,
-            "network_ids": affected_networks,
-        },
+        "data": response_data,
     }
 
 
@@ -4863,13 +5162,13 @@ async def get_lab(
             data["sat"] = file_meta.get("sat", "-1")
             data["viewport"] = file_data.get("viewport")
             data["viewport_authored"] = file_meta.get("viewport_authored") is True
-            file_revision = file_meta.get("revision")
-            if isinstance(file_revision, int):
-                data["revision"] = file_revision
+            data["revision"] = _lab_revision(file_data)
             data["defaults"] = file_data.get("defaults") or {}
+            data["wireless_domains"] = wireless.sanitize_domains(file_data.get("wireless_domains"))
             data.update(_canvas_notes(file_data))
         except (FileNotFoundError, NotADirectoryError, IsADirectoryError, LegacyLabSchemaError, ValueError):
-            pass
+            data.setdefault("revision", 0)
+            data.setdefault("wireless_domains", [])
         return {
             "code": 200,
             "status": "success",
@@ -4903,9 +5202,11 @@ async def get_lab(
     meta["filename"] = relative_path
     meta["path"] = f"/{relative_path}"
     meta["owner"] = current_user.username
+    meta["revision"] = _lab_revision(data)
     meta["defaults"] = data.get("defaults") or {}
     meta["viewport"] = data.get("viewport")
     meta["viewport_authored"] = meta.get("viewport_authored") is True
+    meta["wireless_domains"] = wireless.sanitize_domains(data.get("wireless_domains"))
     meta.setdefault("shared", [])
     meta.pop("annotations", None)
     meta.update(_canvas_notes(data))

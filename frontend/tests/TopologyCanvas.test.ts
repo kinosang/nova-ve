@@ -2714,4 +2714,39 @@ describe('Backspace multi-node deletion (#527)', () => {
       externalModal.remove();
     }
   });
+
+  it('persists every moved node when dragging a multi-node selection with targetNode null', async () => {
+    seedMultiNodeLab();
+    vi.mocked(apiRequest).mockImplementation(async (path: string) => {
+      if (path.endsWith('/node-catalog')) {
+        return emptyCatalogResponse as never;
+      }
+      return { data: {} } as never;
+    });
+    const beforeCount = debouncerMocks.length;
+    render(TopologyCanvas, { props: { labId: 'lab-527' } });
+    const debouncer = debouncerMocks[beforeCount];
+    const flow = screen.getByTestId('svelte-flow-mock');
+
+    await fireEvent(
+      flow,
+      new CustomEvent('mock-flow-event', {
+        detail: {
+          type: 'nodedragstop',
+          detail: {
+            targetNode: null,
+            nodes: [
+              { id: 'node1', position: { x: 310, y: 220 } },
+              { id: 'node2', position: { x: 460, y: 290 } },
+            ],
+          },
+        },
+      })
+    );
+
+    expect(debouncer.pushNodePosition).toHaveBeenCalledWith(1, 310, 220);
+    expect(debouncer.pushNodePosition).toHaveBeenCalledWith(2, 460, 290);
+    expect(get(labState).nodes['1'].left).toBe(310);
+    expect(get(labState).nodes['2'].left).toBe(460);
+  });
 });

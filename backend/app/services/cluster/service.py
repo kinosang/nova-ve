@@ -45,7 +45,7 @@ from app.models.cluster import (
 )
 from app.services import audit_service
 from app.services.async_utils import wait_for_mutation
-from app.services.cluster import artifacts, hosts as host_rules, networks
+from app.services.cluster import artifacts, hosts as host_rules, networks, wireless_start
 from app.services.cluster.agent_client import LocalAgent
 from app.services.cluster.protocol import (
     ACTIVE_STATES,
@@ -839,6 +839,7 @@ class ClusterService:
     def _choose_host(
         self, node: dict[str, Any], key: tuple, *, pinned: str | None,
         data_host: str | None, cpu, ram, network_list: list[dict], images: dict[str, dict],
+        wireless_members: list[dict[str, Any]],
     ) -> str:
         """Pick a host from samples already taken. No I/O with other hosts."""
         kind = str(node.get("type") or "")
@@ -855,6 +856,7 @@ class ClusterService:
             )
         local_image = images.get(local) or {"present": False}
         eligible, refusals = [], []
+        requires_ath9k = wireless_start.needs_ath9k(wireless_members)
         for host_id in candidates:
             host = cluster_registry.hosts[host_id]
             reasons = host_rules.ineligibility(
@@ -874,6 +876,10 @@ class ClusterService:
                     "message": f"{host['name']}: overlay networking is not supported, and the "
                                "node has network links.",
                 })
+            if wireless_members:
+                refusal = wireless_start.capability_refusal(capabilities, ath9k=requires_ath9k)
+                if refusal:
+                    reasons.append({**refusal, "message": f"{host['name']}: {refusal['message']}"})
             if not reasons:
                 image = images[host_id]
                 if not image.get("present") and not local_image.get("present"):
@@ -956,6 +962,167 @@ class ClusterService:
             )
         return next(iter(found), None)
 
+    @staticmethod
+    def _wireless_member_host(
+        runtime: NodeRuntimeService, lab_id: str, node_id: int, node: dict[str, Any],
+    ) -> str | None:
+        entry = cluster_registry.get(lab_id, node_id)
+        holder = cluster_registry.target(entry) if entry else None
+        if holder:
+            return holder
+        local = cluster_registry.local_id
+        if runtime.is_node_running(lab_id, node_id) or runtime._work_dir(lab_id, node_id).exists():
+            return local
+        return node.get("placement_host_id") or node.get("assigned_host_id") or local
+
+    def _wireless_domain_host(self, lab: dict[str, Any], key: tuple) -> str | None:
+        domains = wireless_start.domains_for_node(lab, int(key[1]))
+        if not domains:
+            return None
+        nodes = lab.get("nodes") or {}
+        runtime = NodeRuntimeService()
+        hosts = {
+            self._wireless_member_host(runtime, key[0], peer_id, nodes.get(str(peer_id)) or {})
+            for domain in domains
+            for member in domain.get("members") or []
+            if isinstance(member, dict) and type(peer_id := member.get("node_id")) is int and peer_id != key[1]
+        }
+        hosts.discard(None)
+        if len(hosts) > 1:
+            raise ClusterError(
+                "wireless_cross_host",
+                "Wireless domain members cannot run across multiple compute hosts.",
+            )
+        return next(iter(hosts), None)
+
+    def _wireless_domain_targets(
+        self, lab: dict[str, Any], *, check_capabilities: bool = True,
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Group lab wireless domains by their single owning compute host."""
+        lab_id = str(lab.get("id") or "")
+        nodes = lab.get("nodes") or {}
+        runtime = NodeRuntimeService()
+        local_id = cluster_registry.local_id or "local"
+        by_host: dict[str, list[dict[str, Any]]] = {}
+
+        for domain in lab.get("wireless_domains") or []:
+            if not isinstance(domain, dict):
+                continue
+            hosts: set[str] = set()
+            for member in domain.get("members") or []:
+                if not isinstance(member, dict) or not isinstance(member.get("node_id"), int):
+                    continue
+                nid = int(member["node_id"])
+                hosts.add(self._wireless_member_host(runtime, lab_id, nid, nodes.get(str(nid)) or {}) or local_id)
+
+            if not hosts:
+                target_host = local_id
+            elif len(hosts) > 1:
+                label = str(domain.get("name") or domain.get("id") or "wireless")
+                raise ClusterError(
+                    "wireless_cross_host",
+                    f"Wireless domain {label!r} spans multiple compute hosts; all members must run on one host.",
+                )
+            else:
+                target_host = next(iter(hosts))
+
+            host_record = cluster_registry.hosts.get(target_host)
+            if check_capabilities and host_record is not None:
+                caps = (host_record.get("report") or {}).get("capabilities") or {}
+                if caps or target_host != local_id:
+                    refusal = wireless_start.capability_refusal(caps)
+                    if refusal:
+                        raise ClusterError(
+                            refusal["reason"], f"{host_record.get('name', target_host)}: {refusal['message']}",
+                        )
+            by_host.setdefault(target_host, []).append(domain)
+
+        return by_host
+
+    def sync_wireless_domains(self, lab: dict[str, Any], revision: int) -> dict[str, Any]:
+        from app.services.node_runtime_service import local_execution
+        from app.services.runtime import wifi_domain
+
+        lab_id = str(lab.get("id") or "")
+        local_id = cluster_registry.local_id
+        merged: dict[str, Any] = {}
+        for host_id, domains in self._wireless_domain_targets(lab).items():
+            scoped_lab = wireless_start.without_secrets({**lab, "wireless_domains": domains})
+            if host_id == local_id:
+                with local_execution():
+                    merged.update(wifi_domain.sync_domains(scoped_lab, revision))
+            elif host_id not in cluster_registry.hosts:
+                raise ClusterError(
+                    "pinned_host_unavailable",
+                    f"Compute host {host_id!r} for wireless domain is not enrolled.",
+                )
+            else:
+                result = cluster_registry.agent(host_id).query(
+                    "wireless_sync",
+                    lab_id,
+                    0,
+                    {"lab": scoped_lab, "revision": int(revision), "host_id": host_id},
+                )
+                if isinstance(result, dict):
+                    merged.update(result)
+        return merged
+
+    def wireless_domain_status(self, lab: dict[str, Any]) -> dict[str, Any]:
+        from app.services.node_runtime_service import local_execution
+        from app.services.runtime import wifi_domain
+
+        lab_id = str(lab.get("id") or "")
+        local_id = cluster_registry.local_id
+        merged: dict[str, Any] = {}
+        for host_id, domains in self._wireless_domain_targets(lab).items():
+            scoped_lab = wireless_start.without_secrets({**lab, "wireless_domains": domains})
+            if host_id == local_id:
+                with local_execution():
+                    merged.update(wifi_domain.domain_status(scoped_lab))
+            elif host_id not in cluster_registry.hosts:
+                raise ClusterError(
+                    "pinned_host_unavailable",
+                    f"Compute host {host_id!r} for wireless domain is not enrolled.",
+                )
+            else:
+                result = cluster_registry.agent(host_id).query(
+                    "wireless_status", lab_id, 0, {"lab": scoped_lab}
+                )
+                if isinstance(result, dict):
+                    merged.update(result)
+        return merged
+
+    def cleanup_wireless_domains(self, lab: dict[str, Any]) -> None:
+        from app.services.node_runtime_service import local_execution
+        from app.services.runtime import wifi_domain
+
+        lab_id = str(lab.get("id") or "")
+        local_id = cluster_registry.local_id
+        targets: set[str] = set()
+        try:
+            targets.update(self._wireless_domain_targets(lab).keys())
+        except ClusterError:
+            with cluster_registry.lock:
+                items = list(cluster_registry.placements.items())
+            for key, entry in items:
+                if key[0] == lab_id:
+                    target = cluster_registry.target(entry)
+                    if target:
+                        targets.add(target)
+        for host_id in targets:
+            if host_id == local_id:
+                with local_execution():
+                    wifi_domain.cleanup_lab(lab)
+            elif host_id not in cluster_registry.hosts:
+                raise ClusterError(
+                    "pinned_host_unavailable",
+                    f"Compute host {host_id!r} for wireless domain is not enrolled.",
+                )
+            else:
+                cluster_registry.agent(host_id).query(
+                    "wireless_cleanup", lab_id, 0, {"lab": wireless_start.without_secrets(lab)}
+                )
+
     def _network_guests(self, current: tuple):
         """Hosts that already have guests on a network."""
 
@@ -978,7 +1145,7 @@ class ClusterService:
 
         return guests_for
 
-    async def _transfer(self, host_id: str, node: dict[str, Any], publish) -> None:
+    async def _transfer(self, host_id: str, node: dict[str, Any], publish, *, templates: bool = True) -> None:
         """Copy the node's immutable inputs to a remote host."""
         if host_id == cluster_registry.local_id:
             return
@@ -1001,8 +1168,8 @@ class ClusterService:
 
         def send() -> None:
             shown[0] = -1
-            templates = artifacts.manifest(("templates", p) for p in artifacts.template_files(node))
-            agent.sync_artifacts(templates)
+            if templates:
+                agent.sync_artifacts(artifacts.manifest(("templates", p) for p in artifacts.template_files(node)))
             if kind == "docker":
                 reference = str(node.get("image") or "")
                 source = artifacts.docker_image_id(reference)
@@ -1068,9 +1235,10 @@ class ClusterService:
                 resume = None
                 if entry and entry["state"] in ACTIVE_STATES:
                     resume = await self._resolve_active(db, key, entry)
-                    entry = cluster_registry.get(*key)
-                    if entry["state"] == "running":
-                        return entry
+                    if resume is None:
+                        entry = cluster_registry.get(*key)
+                        if entry["state"] == "running":
+                            return entry
                 images = await self._probe(db, lab, key, resume)
                 async with admission() as view:
                     ticket = await self._reserve(db, view, key, resume, images)
@@ -1104,6 +1272,16 @@ class ClusterService:
                     f"{cluster_registry.host_name(together)}.",
                 )
             pinned = pinned or together
+        wifi_host = self._wireless_domain_host(lab, key)
+        if wifi_host:
+            mine = data_host or pinned or (local if local_running else None)
+            if mine and mine != wifi_host:
+                raise ClusterError(
+                    "wireless_cross_host",
+                    "Wireless domain members cannot run across multiple compute hosts "
+                    f"(expected {cluster_registry.host_name(wifi_host)}).",
+                )
+            pinned = pinned or wifi_host
         return {
             "node": node, "entry": entry, "local_running": local_running,
             "data_host": data_host, "pinned": pinned,
@@ -1149,17 +1327,16 @@ class ClusterService:
                     f"This node's disk is on {cluster_registry.host_name(data_host)}. Reassignment "
                     "is disabled; wipe the node to place it elsewhere.",
                 )
+            wireless_members = (
+                await asyncio.to_thread(wireless_start.members_for_start, view.lab, int(key[1]))
+                if view.lab.get("wireless_domains") else []
+            )
             cpu, ram = runtime.node_quota_resources(node, quota=quota)
-            # Committed with the reservation, so that concurrent convergence
-            # counts this host before anything is sent to it. An unfinished
-            # attempt may have left attachments behind: keep those too.
-            uids = set(overlay_uids(view.lab, key[1]))
             if resume:
                 target = resume["host_id"]
                 operation_id, revision = resume["operation_id"], resume["revision"]
                 if (entry or {}).get("operation_id") != operation_id or entry["revision"] != revision:
                     raise ClusterError("operation_superseded", "A newer operation replaced this start.")
-                uids |= set(resume.get("networks") or [])
             else:
                 if need["local_running"]:
                     target = cluster_registry.local_id
@@ -1176,6 +1353,7 @@ class ClusterService:
                     target = self._choose_host(
                         node, key, pinned=pinned, data_host=data_host, cpu=cpu, ram=ram,
                         network_list=network_list, images=images["hosts"],
+                        wireless_members=wireless_members,
                     )
                     if quota is not None:
                         try:
@@ -1184,6 +1362,11 @@ class ClusterService:
                             raise ClusterError("quota_exceeded", str(exc), status=400) from exc
                 operation_id = str(uuid.uuid4())
                 revision = int((entry or {}).get("revision") or 0) + 1
+            # Concurrent convergence acts on these IDs; until remote wireless
+            # preflight passes, keep only attachments from an earlier attempt.
+            uids = set((resume or {}).get("networks") or [])
+            if not wireless_members or target == cluster_registry.local_id:
+                uids.update(overlay_uids(view.lab, key[1]))
             uids = sorted(uids)
             previous_digest = (entry or {}).get("link_digest") if resume else ""
             cluster_registry.put({
@@ -1201,6 +1384,7 @@ class ClusterService:
                 "operation_id": operation_id, "revision": revision, "networks": uids,
                 "resume": bool(resume), "data_host": data_host,
                 "definition": launch_definition(node),
+                "wireless_members": wireless_members,
             }
             try:
                 view.assign(target)
@@ -1237,21 +1421,31 @@ class ClusterService:
         )
         if self._superseded(key, ticket):
             raise replaced
-        lab = None
         paths = [ticket["lab_path"], await find_runtime_lab_path(get_settings().LABS_DIR, key[0])]
         for path in filter(None, paths):
             try:
-                found = await asyncio.to_thread(LabService.read_lab_json_static, path)
+                lab = await asyncio.to_thread(LabService.read_lab_json_static, path)
             except (OSError, ValueError):
                 continue
-            if str(found.get("id")) == key[0]:
-                lab = found
-                if path != cluster_registry.get(*key)["lab_path"]:
-                    cluster_registry.update(key, lab_path=path)
+            if str(lab.get("id")) == key[0]:
                 break
-        node = ((lab or {}).get("nodes") or {}).get(str(key[1]))
+        else:
+            raise replaced
+        node = (lab.get("nodes") or {}).get(str(key[1]))
         if not isinstance(node, dict) or launch_definition(node) != ticket["definition"]:
             raise replaced
+        if ticket["wireless_members"] or wireless_start.domains_for_node(lab, key[1]):
+            target = ticket["target"]
+            if self._wireless_domain_host(lab, key) not in (None, target):
+                raise replaced
+            members = await asyncio.to_thread(wireless_start.members_for_start, lab, key[1])
+            if wireless_start.intent(members, target) != wireless_start.intent(ticket["wireless_members"], target):
+                raise replaced
+        with cluster_registry.lock:
+            if self._superseded(key, ticket):
+                raise replaced
+            if path != cluster_registry.placements[key]["lab_path"]:
+                cluster_registry.update(key, lab_path=path)
 
     async def _dispatch(self, db: AsyncSession, key: tuple, ticket: dict[str, Any]) -> dict[str, Any]:
         """Prepare the host and send the start. Holds only the node lock."""
@@ -1260,6 +1454,10 @@ class ClusterService:
         resume, data_host, uids = ticket["resume"], ticket["data_host"], ticket["networks"]
         node_id = key[1]
         node = lab["nodes"][str(node_id)]
+        members = ticket["wireless_members"]
+        remote = target != cluster_registry.local_id
+        expected = wireless_start.intent(members, target) if members else None
+        wireless_secrets: dict[str, str] = {}
         replaced = ClusterError("operation_superseded", "A newer operation replaced this start.")
 
         async def publish(**extra: Any) -> None:
@@ -1267,8 +1465,41 @@ class ClusterService:
 
         try:
             await publish(message=f"Assigned to {cluster_registry.host_name(target)}.")
-            request_lab = copy.deepcopy(lab)
+            request_lab = wireless_start.without_secrets(copy.deepcopy(lab))
             request_lab["nodes"][str(node_id)]["assigned_host_id"] = target
+            if expected and remote:
+                domains = self._wireless_domain_targets(request_lab, check_capabilities=False)
+                request_lab["wireless_domains"] = domains.get(target, [])
+                for domain in request_lab["wireless_domains"]:
+                    for member in domain["members"]:
+                        request_lab["nodes"][str(member["node_id"])]["assigned_host_id"] = target
+                agent = cluster_registry.agent(target)
+                host = cluster_registry.hosts[target]
+                caps = (host.get("report") or {}).get("capabilities") or {}
+                refusal = wireless_start.capability_refusal(caps, ath9k=wireless_start.needs_ath9k(members))
+                if refusal:
+                    raise ClusterError(refusal["reason"], f"{cluster_registry.host_name(target)}: {refusal['message']}")
+                entries = await asyncio.to_thread(wireless_start.artifact_manifest, request_lab, node_id, members)
+                if self._superseded(key, ticket):
+                    raise replaced
+                if entries:
+                    await asyncio.to_thread(agent.sync_artifacts, entries)
+                response = await asyncio.to_thread(
+                    agent.query, "wireless_preflight", key[0], node_id,
+                    {"lab": request_lab, "wireless_start": expected},
+                )
+                if not isinstance(response, dict) or response.get("ok") is not True:
+                    raise ClusterError("wireless_preflight_failed", "The compute host did not confirm wireless preflight.")
+                await self._check_current(db, key, ticket)
+                uids = sorted(set(uids).union(overlay_uids(lab, node_id)))
+                with cluster_registry.lock:
+                    if self._superseded(key, ticket):
+                        raise replaced
+                    cluster_registry.update(key, networks=uids)
+                await self.flush(db)
+                ticket["networks"] = uids
+                if self._superseded(key, ticket):
+                    raise replaced
             prepared, attached = await networks.ensure_for_node(
                 db, request_lab, node_id, target, self._network_guests(key)
             ) if cluster_registry.enabled else (request_lab, [])
@@ -1276,8 +1507,12 @@ class ClusterService:
             if not self._superseded(key, ticket):
                 cluster_registry.update(key, networks=uids)
                 await self.flush(db)
-            await self._transfer(target, node, publish)
+            await self._transfer(target, node, publish, templates=not (expected and remote))
             await self._check_current(db, key, ticket)
+            if expected and remote:
+                from app.services.runtime.wifi_seed import node_wireless_secrets
+
+                wireless_secrets = node_wireless_secrets(prepared, node_id, members=members)
         except BaseException as exc:
             message = getattr(exc, "message", None) or str(exc)
             await self._abandon(db, key, ticket, message)
@@ -1286,11 +1521,21 @@ class ClusterService:
             raise
         cluster_registry.update(key, data_host_id=target)
         await self.flush(db)
+        execute_payload: dict[str, Any] = {
+            "operation_id": operation_id,
+            "action": "start",
+            "revision": revision,
+            "lab": prepared,
+            "node_id": int(node_id),
+        }
+        if expected:
+            execute_payload["wireless_start"] = expected
+            if wireless_secrets:
+                execute_payload["wireless_secrets"] = wireless_secrets
         try:
             result = await asyncio.to_thread(
                 cluster_registry.agent(target).execute,
-                {"operation_id": operation_id, "action": "start", "revision": revision,
-                 "lab": prepared, "node_id": int(node_id)},
+                execute_payload,
             )
         except HostUnreachable as exc:
             if not self._superseded(key, ticket):

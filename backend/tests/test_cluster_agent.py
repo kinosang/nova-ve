@@ -5,6 +5,7 @@ import asyncio
 import re
 import hashlib
 import io
+import json
 import socket
 import ssl
 import sys
@@ -56,6 +57,44 @@ def request(operation_id, revision, action="start"):
     return {"operation_id": operation_id, "revision": revision, "action": action, "lab": lab, "node_id": 1}
 
 
+def _write_ethernet_profile(template):
+    profiles = template.with_suffix("") / "wireless_profiles"
+    profiles.mkdir(parents=True)
+    (profiles / "radio@1.json").write_text(json.dumps({
+        "attachment": "ethernet",
+        "transport": "ethernet",
+        "receive": "fixed",
+        "default_frequency": 2437,
+        "codec": {
+            "kind": "ethernet", "format": "sample", "ethertype": 0x88B5,
+            "header_length": 14, "frequency": {"source": "endpoint"},
+            "check_beacon": False,
+        },
+        "roles": {
+            "ap": {"inputs": [], "seed": {"renderer": "none"}},
+            "sta": {"inputs": [], "seed": {"renderer": "none"}},
+        },
+    }), encoding="utf-8")
+
+
+@pytest.fixture
+def radio_templates(cluster_env):
+    templates = cluster_env.settings.USER_TEMPLATES_DIR / "qemu"
+    templates.mkdir()
+    ethernet = templates / "ethernet-radio.yml"
+    ethernet.write_text(
+        "type: qemu\nname: Ethernet radio\nethernet: 1\nextras:\n  wireless_endpoints:\n"
+        '    - {id: radio0, profile: "template:radio@1", role: ap, interface_index: 0}\n',
+        encoding="utf-8",
+    )
+    _write_ethernet_profile(ethernet)
+    (templates / "native-radio.yml").write_text(
+        "type: qemu\nname: Native radio\nethernet: 1\nextras:\n  wireless_endpoints:\n"
+        '    - {id: radio0, profile: "builtin:vwifi-ath9k@1", role: sta}\n',
+        encoding="utf-8",
+    )
+
+
 def test_operation_ids_are_idempotent_and_revisions_fence_delayed_requests(cluster_env, runtime):
     core = AgentCore(mirror_labs=True)
     first = core.execute(request("op-1", 1))
@@ -95,6 +134,275 @@ def test_identifiers_cannot_leave_the_agent_directories(cluster_env, runtime):
         core.operation("../x")
 
 
+@pytest.mark.parametrize(
+    "changed",
+    [{"profile_digest": "0" * 64}, {"role": "sta"}, {"interface_index": 1}, {"frequency": 2412}],
+    ids=["descriptor", "role", "ethernet-index", "frequency"],
+)
+def test_wireless_commit_revalidates_the_actual_launch_snapshot(cluster_env, radio_templates, monkeypatch, changed):
+    from app.services import wireless
+    from app.services.cluster import wireless_start
+    from app.services.runtime import wifi_domain
+
+    core = AgentCore(mirror_labs=True)
+    payload = request("wireless-launch", 1)
+    lab = payload["lab"]
+    lab["nodes"]["1"].update(
+        template="ethernet-radio", assigned_host_id=HOST_ID, interfaces=[{"id": 0, "name": "eth0"}],
+    )
+    lab["wireless_domains"] = [{"id": "rf", "name": "Radio", "members": [
+        {"node_id": 1, "endpoint": "radio0"},
+    ]}]
+    members = wireless.members(lab, 1)
+    payload["wireless_start"] = wireless_start.intent(members, HOST_ID)
+    monkeypatch.setattr(wifi_domain, "wireless_supported", lambda: True)
+    core.query("wireless_preflight", LAB_ID, 1, {
+        "lab": lab, "wireless_start": payload["wireless_start"],
+    })
+    launched = set()
+
+    def start(self, lab_data, node_id, *, wireless_preflight, **_kwargs):
+        wireless_preflight([{**members[0], **changed}])
+        launched.add(node_id)
+
+    monkeypatch.setattr(NodeRuntimeService, "start_node", start)
+    result = core.execute(payload)
+    assert (result["state"], result["reason"], result["running"]) == (
+        "failed", "wireless_profile_mismatch", False,
+    )
+    assert not launched
+    assert not (cluster_env.settings.LABS_DIR / f"{LAB_ID}.json").exists()
+
+
+@pytest.mark.parametrize(
+    ("intent_change", "peer_host", "expected"),
+    [
+        ({"digest": "0" * 64}, HOST_ID, "wireless_profile_mismatch"),
+        ({"protocol": "legacy"}, HOST_ID, "wireless_protocol_unsupported"),
+        ({}, "a-different-host", "wireless_cross_host"),
+    ],
+)
+def test_wireless_preflight_refuses_an_incompatible_definition_without_writing_files(
+    cluster_env, radio_templates, monkeypatch, intent_change, peer_host, expected,
+):
+    from app.services import wireless
+    from app.services.cluster import wireless_start
+    from app.services.runtime import wifi_domain
+
+    lab = request("wireless-preflight", 1)["lab"]
+    lab["nodes"]["1"].update(
+        template="ethernet-radio", assigned_host_id=HOST_ID, interfaces=[{"id": 0, "name": "eth0"}],
+    )
+    lab["nodes"]["2"] = node(2, template="native-radio", assigned_host_id=HOST_ID)
+    lab["wireless_domains"] = [{"id": "rf", "name": "Radio", "members": [
+        {"node_id": 1, "endpoint": "radio0"}, {"node_id": 2, "endpoint": "radio0"},
+    ]}]
+    intent = {**wireless_start.intent(wireless.members(lab, 1), HOST_ID), **intent_change}
+    lab["nodes"]["2"]["assigned_host_id"] = peer_host
+    monkeypatch.setattr(wifi_domain, "wireless_supported", lambda: True)
+    core = AgentCore(mirror_labs=True)
+    lab_dir, tmp_dir = cluster_env.settings.LABS_DIR, cluster_env.settings.TMP_DIR
+    before = set(lab_dir.rglob("*")) | set(tmp_dir.rglob("*"))
+
+    with pytest.raises(ClusterError) as caught:
+        core.query("wireless_preflight", LAB_ID, 1, {
+            "lab": lab, "wireless_start": intent,
+        })
+    assert caught.value.reason == expected
+    assert (set(lab_dir.rglob("*")) | set(tmp_dir.rglob("*"))) == before
+
+
+@pytest.mark.parametrize(
+    ("extras", "error"),
+    [
+        ({"architecture": "aarch64"}, "x86_64"),
+        ({"qemu_version": "10.2.0"}, "10.2.1"),
+        ({"qemu_options": "-device vwifi-ath9k"}, "managed vwifi-ath9k PCI"),
+        ({"qemu_options": "-accel tcg"}, "requires KVM"),
+        ({"qemu_options": "-accel=tcg"}, "separate argument"),
+        ({"qemu_options": "-accel"}, "requires an argument"),
+        ({"qemu_options": "-M q35,accel=tcg"}, "requires KVM"),
+        ({"qemu_options": "-machine microvm"}, "PCI machine"),
+        ({"architecture": " x86_64 ", "qemu_version": " 10.2.1 ",
+          "qemu_options": "-machine q35,accel=kvm"}, None),
+    ],
+    ids=[
+        "architecture", "version", "device", "accelerator", "joined-accelerator",
+        "missing-accelerator", "machine-accelerator", "machine", "compatible",
+    ],
+)
+def test_ath9k_preflight_checks_selected_qemu_before_writing_files(
+    cluster_env, radio_templates, monkeypatch, extras, error,
+):
+    from app.services import qemu_versions, wireless
+    from app.services.cluster import wireless_start
+    from app.services.runtime import wifi_domain
+
+    lab = request("ath9k-config", 1)["lab"]
+    lab["nodes"]["1"].update(template="native-radio", assigned_host_id=HOST_ID, extras=extras)
+    lab["wireless_domains"] = [{"id": "rf", "name": "Radio", "members": [
+        {"node_id": 1, "endpoint": "radio0"},
+    ]}]
+    start = wireless_start.intent(wireless.members(lab, 1), HOST_ID)
+    bios = cluster_env.tmp / "bios-256k.bin"
+    bios.touch()
+    monkeypatch.setattr(wifi_domain, "wireless_supported", lambda: True)
+    monkeypatch.setattr(qemu_versions, "vwifi_kvm_available", lambda: True)
+    monkeypatch.setattr(qemu_versions, "resolve_vwifi_binary", lambda: cluster_env.tmp / "patched-qemu")
+    monkeypatch.setattr(qemu_versions, "VWIFI_QEMU_DATA", cluster_env.tmp / "qemu-data")
+    monkeypatch.setattr(qemu_versions, "VWIFI_SEABIOS", bios)
+    core = AgentCore(mirror_labs=True)
+    before = set(cluster_env.tmp.rglob("*"))
+    args = {"lab": lab, "wireless_start": start}
+
+    if error is None:
+        assert core.query("wireless_preflight", LAB_ID, 1, args) == {"ok": True}
+    else:
+        with pytest.raises(ClusterError, match=error) as caught:
+            core.query("wireless_preflight", LAB_ID, 1, args)
+        assert caught.value.reason == "runtime_error"
+    assert set(cluster_env.tmp.rglob("*")) == before
+
+
+def test_ethernet_wireless_preflight_accepts_without_probing_radio_or_writing_files(
+    cluster_env, radio_templates, monkeypatch,
+):
+    from app.services import qemu_versions, wireless
+    from app.services.cluster import wireless_start
+    from app.services.runtime import wifi_domain
+
+    lab = request("ethernet-preflight", 1)["lab"]
+    lab["nodes"]["1"].update(
+        template="ethernet-radio", assigned_host_id=HOST_ID, interfaces=[{"id": 0, "name": "eth0"}],
+        extras={"qemu_version": "10.2.0", "qemu_options": "-accel tcg"},
+    )
+    lab["wireless_domains"] = [{"id": "rf", "name": "Radio", "members": [
+        {"node_id": 1, "endpoint": "radio0"},
+    ]}]
+    start = wireless_start.intent(wireless.members(lab, 1), HOST_ID)
+    monkeypatch.setattr(wifi_domain, "wireless_supported", lambda: True)
+    monkeypatch.setattr(qemu_versions, "vwifi_kvm_available", lambda: pytest.fail("Unexpected radio KVM probe"))
+    monkeypatch.setattr(qemu_versions, "resolve_vwifi_binary", lambda: pytest.fail("Unexpected radio binary probe"))
+    core = AgentCore(mirror_labs=True)
+    before = set(cluster_env.tmp.rglob("*"))
+
+    assert core.query("wireless_preflight", LAB_ID, 1, {"lab": lab, "wireless_start": start}) == {"ok": True}
+    assert set(cluster_env.tmp.rglob("*")) == before
+
+
+@pytest.mark.parametrize("unjoined", [
+    '    - {id: unused, profile: "template:radio@1", role: sta, interface_index: 0}\n',
+    '    - {id: unused, profile: "builtin:vwifi-ath9k@1", role: sta}\n',
+], ids=["ethernet", "pci"])
+def test_wireless_preflight_rejects_changed_radio_ordinal_before_writing_files(cluster_env, unjoined):
+    from app.services import wireless
+    from app.services.cluster import wireless_start
+
+    lab = request("radio-ordinal", 1)["lab"]
+    lab["nodes"]["1"].update(template="worker-radio", assigned_host_id=HOST_ID,
+                             interfaces=[{"id": 0, "name": "eth0"}])
+    lab["wireless_domains"] = [{"id": "rf", "name": "Radio", "members": [
+        {"node_id": 1, "endpoint": "radio0"},
+    ]}]
+    template = cluster_env.settings.USER_TEMPLATES_DIR / "qemu" / "worker-radio.yml"
+    _write_ethernet_profile(template)
+    header = "type: qemu\nname: Worker radio\nethernet: 1\nextras:\n  wireless_endpoints:\n"
+    radio = '    - {id: radio0, profile: "builtin:vwifi-ath9k@1", role: ap}\n'
+    template.write_text(header + radio, encoding="utf-8")
+    controller_members = wireless.members(lab, 1)
+    assert [(m["endpoint"], m["endpoint_index"]) for m in controller_members] == [("radio0", 0)]
+    start = wireless_start.intent(controller_members, HOST_ID)
+
+    template.write_text(header + unjoined + radio, encoding="utf-8")
+    worker_members = wireless.members(lab, 1)
+    assert [(m["endpoint"], m["endpoint_index"]) for m in worker_members] == [("radio0", 1)]
+    core = AgentCore(mirror_labs=True)
+    before = set(cluster_env.tmp.rglob("*"))
+
+    with pytest.raises(ClusterError) as caught:
+        core.query("wireless_preflight", LAB_ID, 1, {"lab": lab, "wireless_start": start})
+    assert caught.value.reason == "wireless_profile_mismatch"
+    assert set(cluster_env.tmp.rglob("*")) == before
+
+
+def test_ath9k_preflight_checks_worker_binary_even_with_matching_profiles(cluster_env, radio_templates, monkeypatch):
+    from app.services import qemu_versions, wireless
+    from app.services.cluster import wireless_start
+    from app.services.runtime import wifi_domain
+
+    lab = request("ath9k-preflight", 1)["lab"]
+    lab["nodes"]["1"].update(template="native-radio", assigned_host_id=HOST_ID)
+    lab["wireless_domains"] = [{"id": "rf", "name": "Radio", "members": [
+        {"node_id": 1, "endpoint": "radio0"},
+    ]}]
+    start = wireless_start.intent(wireless.members(lab, 1), HOST_ID)
+    monkeypatch.setattr(wifi_domain, "wireless_supported", lambda: True)
+    monkeypatch.setattr(qemu_versions, "vwifi_kvm_available", lambda: True)
+    monkeypatch.setattr(qemu_versions, "resolve_vwifi_binary", lambda: None)
+    core = AgentCore(mirror_labs=True)
+
+    caps = core.status()["capabilities"]
+    assert (caps["wireless"], caps["wireless_protocol"], caps["wireless_ath9k"]) == (True, "nova-v1", False)
+    with pytest.raises(ClusterError) as caught:
+        core.query("wireless_preflight", LAB_ID, 1, {"lab": lab, "wireless_start": start})
+    assert caught.value.reason == "wireless_ath9k_unavailable"
+
+
+def test_wireless_preflight_target_must_match_agent_identity(cluster_env):
+    from fastapi.testclient import TestClient
+
+    from app.services.cluster.agent_app import create_agent_app
+
+    core = AgentCore(mirror_labs=True)
+    with TestClient(create_agent_app(core, HOST_ID)) as client:
+        response = client.post("/v1/query", headers={"X-Nova-Host-Id": HOST_ID}, json={
+            "name": "wireless_preflight", "lab_id": LAB_ID, "node_id": 1,
+            "args": {"wireless_start": {"host_id": "other-host", "protocol": "nova-v1"}},
+        })
+    assert response.status_code == 403
+    assert response.json()["reason"] == "wrong_host"
+
+
+def test_wireless_start_cannot_omit_preflight_contract(cluster_env, radio_templates, runtime):
+    payload = request("wireless-unchecked", 1)
+    lab = payload["lab"]
+    lab["nodes"]["1"].update(template="native-radio", assigned_host_id=HOST_ID)
+    lab["wireless_domains"] = [{"id": "rf", "name": "Radio", "members": [
+        {"node_id": 1, "endpoint": "radio0"},
+    ]}]
+
+    result = AgentCore(mirror_labs=True).execute(payload)
+    assert result["reason"] == "wireless_protocol_unsupported"
+    assert runtime["starts"] == 0
+    assert not (cluster_env.settings.LABS_DIR / f"{LAB_ID}.json").exists()
+
+
+def test_regular_artifact_discovery_excludes_wireless_profile_resources(cluster_env, monkeypatch):
+    import os
+    from pathlib import Path
+
+    image = cluster_env.settings.IMAGES_DIR / "qemu" / "img"
+    templates = cluster_env.settings.USER_TEMPLATES_DIR
+    for root in (image, templates / "qemu" / "sample"):
+        profile = root / "wireless_profiles"
+        profile.mkdir(parents=True)
+        (profile / "descriptor.json").write_text("{}")
+        (profile / "seed-data.txt").write_text("profile-only content")
+    (image / "disk.qcow2").touch()
+    (templates / "qemu" / "sample.yml").touch()
+
+    scandir = os.scandir
+
+    def exclude_sidecar_walk(path):
+        assert Path(path).name != "wireless_profiles"
+        return scandir(path)
+
+    with monkeypatch.context() as context:
+        context.setattr(os, "scandir", exclude_sidecar_walk)
+        assert artifacts.image_files(node(1)) == ["qemu/img/disk.qcow2"]
+        assert artifacts.template_files(node(1)) == ["qemu/sample.yml"]
+
+
 def test_artifacts_transfer_once_verify_and_never_overwrite_images(cluster_env):
     payload = b"disk"
     digest = hashlib.sha256(payload).hexdigest()
@@ -113,6 +421,149 @@ def test_artifacts_transfer_once_verify_and_never_overwrite_images(cluster_env):
     for path in ("../escape", "/etc/passwd", "a/../../b"):
         with pytest.raises(ClusterError):
             artifacts.receive("images", path, digest, [payload])
+
+
+@pytest.mark.parametrize("linked", ["directory", "file"])
+def test_managed_artifacts_reject_symlinked_destination(cluster_env, linked):
+    templates = cluster_env.settings.USER_TEMPLATES_DIR
+    (templates / "qemu").mkdir()
+    local = cluster_env.tmp / "local"
+    local.mkdir()
+    existing = local / "sample.yml"
+    existing.write_bytes(b"local template")
+    if linked == "directory":
+        (templates / "qemu" / "other").symlink_to(local, target_is_directory=True)
+    else:
+        (templates / "qemu" / "other").mkdir()
+        (templates / "qemu" / "other" / "sample.yml").symlink_to(existing)
+    data = b"replicated template"
+    digest = hashlib.sha256(data).hexdigest()
+    entry = {"root": "templates", "path": "qemu/other/sample.yml", "sha256": digest,
+             "size": len(data), "immutable": True}
+    with pytest.raises(ClusterError) as check:
+        artifacts.missing([entry])
+    assert check.value.reason == "invalid_request"
+    with pytest.raises(ClusterError) as receive:
+        artifacts.receive("templates", entry["path"], digest, [data], immutable=True)
+    assert receive.value.reason == "invalid_request"
+    assert existing.read_bytes() == b"local template"
+
+
+def test_managed_profile_upload_cannot_replace_local_content(cluster_env):
+    root = cluster_env.settings.USER_TEMPLATES_DIR
+    relative = "qemu/sample/wireless_profiles/serial.wasm"
+    profile = root / relative
+    profile.parent.mkdir(parents=True)
+    profile.write_bytes(b"locally installed module")
+    data = b"different module"
+    with pytest.raises(ClusterError) as caught:
+        artifacts.receive("templates", relative, hashlib.sha256(data).hexdigest(), [data])
+    assert caught.value.reason == "artifact_conflict"
+    assert profile.read_bytes() == b"locally installed module"
+
+
+@pytest.mark.parametrize("retarget", [None, "sidecar", "outside"])
+def test_remote_artifact_upload_allows_only_safe_media_alias_sources(cluster_env, monkeypatch, retarget):
+    root = cluster_env.settings.IMAGES_DIR
+    alias = root / "qemu/img/hda.qcow2"
+    alias.parent.mkdir(parents=True)
+    disk = root / "qemu/shared/disk.qcow2"
+    disk.parent.mkdir()
+    disk.write_bytes(b"original disk contents")
+    sidecar = alias.parent / "wireless_profiles" / "private.cfg"
+    sidecar.parent.mkdir()
+    sidecar.write_bytes(b"unselected sidecar")
+    outside = cluster_env.tmp / "outside.qcow2"
+    outside.write_bytes(b"outside the image root")
+    alias.symlink_to("../shared/disk.qcow2")
+
+    entries = artifacts.manifest([("images", path) for path in artifacts.image_files(node(1))])
+    agent = RemoteAgent(HOST_ID, "127.0.0.1", 443, ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT))
+    uploaded = {}
+
+    def request(method, path, **kwargs):
+        if method == "POST":
+            if retarget:
+                alias.unlink()
+                alias.symlink_to(sidecar if retarget == "sidecar" else outside)
+            return httpx.Response(200, json={"missing": entries})
+        uploaded[kwargs["params"]["path"]] = b"".join(kwargs["content"])
+        return httpx.Response(200)
+
+    monkeypatch.setattr(agent, "_request", request)
+    if retarget:
+        with pytest.raises(ClusterError) as caught:
+            agent.sync_artifacts(entries)
+        assert caught.value.reason == "invalid_request"
+        assert uploaded == {}
+    else:
+        assert agent.sync_artifacts(entries) == 1
+        assert uploaded == {"qemu/img/hda.qcow2": b"original disk contents"}
+
+
+def test_existing_media_alias_is_not_followed_as_an_artifact_destination(cluster_env):
+    root = cluster_env.settings.IMAGES_DIR
+    relative = "qemu/img/hda.qcow2"
+    alias = root / relative
+    alias.parent.mkdir(parents=True)
+    disk = root / "qemu/disk.qcow2"
+    data = b"existing disk"
+    disk.write_bytes(data)
+    alias.symlink_to("../disk.qcow2")
+    digest = hashlib.sha256(data).hexdigest()
+    entry = {"root": "images", "path": relative, "size": len(data), "sha256": digest}
+
+    with pytest.raises(ClusterError) as manifest:
+        artifacts.manifest([("images", relative)], immutable=True)
+    assert manifest.value.reason == "invalid_request"
+    with pytest.raises(ClusterError) as check:
+        artifacts.missing([entry])
+    assert check.value.reason == "invalid_request"
+    with pytest.raises(ClusterError) as receive:
+        artifacts.receive("images", relative, digest, [data])
+    assert receive.value.reason == "invalid_request"
+    assert disk.read_bytes() == data and alias.is_symlink()
+
+
+def test_remote_artifact_upload_requires_agent_to_acknowledge_immutable_mode(cluster_env, monkeypatch):
+    templates = cluster_env.settings.USER_TEMPLATES_DIR
+    (templates / "sample.yml").write_text("selected template")
+    entries = artifacts.manifest([("templates", "sample.yml")], immutable=True)
+    agent = RemoteAgent(HOST_ID, "127.0.0.1", 443, ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT))
+    uploaded = []
+
+    def request(method, path, **kwargs):
+        if method == "POST":
+            return httpx.Response(200, json={"missing": entries})
+        uploaded.extend(kwargs["content"])
+        return httpx.Response(200)
+
+    monkeypatch.setattr(agent, "_request", request)
+    with pytest.raises(ClusterError) as caught:
+        agent.sync_artifacts(entries)
+    assert caught.value.reason == "wireless_protocol_unsupported"
+    assert uploaded == []
+
+
+def test_remote_artifact_check_cannot_request_files_outside_offered_manifest(cluster_env, monkeypatch):
+    images = cluster_env.settings.IMAGES_DIR
+    (images / "additional.txt").write_text("not offered for transfer")
+    legitimate = {"root": "images", "path": "qemu/img/hda.qcow2", "size": 4, "sha256": "1" * 64}
+    extra = {"root": "images", "path": "additional.txt", "size": 24, "sha256": "2" * 64}
+    agent = RemoteAgent(HOST_ID, "127.0.0.1", 443, ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT))
+    uploaded = []
+
+    def request(method, path, **kwargs):
+        if method == "POST":
+            return httpx.Response(200, json={"missing": [extra]})
+        uploaded.extend(kwargs["content"])
+        return httpx.Response(200)
+
+    monkeypatch.setattr(agent, "_request", request)
+    with pytest.raises(ClusterError) as caught:
+        agent.sync_artifacts([legitimate])
+    assert caught.value.reason == "transfer_failed"
+    assert uploaded == []
 
 
 def _free_port():
@@ -218,6 +669,19 @@ def test_agent_requires_mutual_tls_bound_to_its_host_id_and_tunnels_consoles(
             content=iter([payload[:1000000], payload[1000000:]]), timeout=30,
         )
         assert (cluster_env.settings.IMAGES_DIR / "qemu/up/hda.qcow2").read_bytes() == payload
+        template = cluster_env.settings.USER_TEMPLATES_DIR / "sample.yml"
+        template.write_bytes(b"agent-local template")
+        entries = artifacts.manifest([("templates", "sample.yml")], immutable=True)
+        assert agent.sync_artifacts(entries) == 0
+        with pytest.raises(ClusterError) as conflict:
+            agent._request(
+                "PUT", "/artifacts/templates",
+                params={"path": "sample.yml", "sha256": hashlib.sha256(b"edited template").hexdigest(),
+                        "immutable": "true"},
+                content=iter([b"edited template"]),
+            )
+        assert conflict.value.reason == "artifact_conflict"
+        assert template.read_bytes() == b"agent-local template"
         with pytest.raises(ClusterError) as rejected:
             agent._request(
                 "PUT", "/artifacts/images", params={"path": "../x", "sha256": digest},

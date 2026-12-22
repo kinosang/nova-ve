@@ -733,6 +733,12 @@ def draft(
         link_id: index for index, spec in enumerate(batch.add.links) for link_id in link_refs[spec.ref]
     }
     _check_new_macs(candidate, set(authored), authored)
+    from app.services import wireless
+
+    try:
+        wireless.validate_domains_if_present(candidate)
+    except ValueError as exc:
+        raise EditError(422, "invalid_edit", str(exc)) from exc
     collect_implicit(candidate, live, removed)
     new_nodes = [candidate["nodes"][str(node_id)] for node_id in node_refs.values()]
     result = {
@@ -815,6 +821,8 @@ def _replay(receipt, live: dict, *, owner: str, digest: str) -> EditOutcome:
 
 def _commit(filename: str, candidate: dict, result: dict) -> None:
     """The single write of an edit. ``_replace_json`` swaps the file in one step."""
+    from app.services import wireless
+
     candidate.pop("topology", None)
     try:
         revision = LabService.write_lab_json_static(filename, candidate)
@@ -885,6 +893,9 @@ async def apply_edit(
     owner = user.username
 
     async def store() -> EditOutcome:
+        from app.services import wireless
+
+        sync_req: tuple[dict, int] | None = None
         async with _hold_removed_nodes(batch), lab_membership_lock(filename):
             live = await asyncio.to_thread(read_lab, filename)
             _check_identity(batch, live)
@@ -904,6 +915,26 @@ async def apply_edit(
                     candidate, key_hash, owner=owner, lab=str(live.get("id") or ""), digest=digest, result=result,
                 )
             await asyncio.to_thread(_commit, filename, candidate, result)
+            if batch.remove.nodes:
+                lab_id = str(live.get("id") or "").strip()
+                if lab_id:
+                    for spec in batch.remove.nodes:
+                        removed_endpoints = [
+                            member["endpoint"]
+                            for domain in live.get("wireless_domains") or []
+                            if isinstance(domain, dict)
+                            for member in domain.get("members") or []
+                            if isinstance(member, dict)
+                            and member.get("node_id") == spec.node_id
+                            and isinstance(member.get("endpoint"), str)
+                        ]
+                        if removed_endpoints:
+                            await asyncio.to_thread(
+                                wireless.forget_node_secrets, lab_id, spec.node_id, removed_endpoints
+                            )
+            sync_req = wireless.distance_sync_snapshot(live, candidate, int(result["revision"]))
+        if sync_req is not None:
+            await wireless.sync_runtime(*sync_req)
         meta = live.get("meta")
         return EditOutcome(result, False, meta.get("name") if isinstance(meta, dict) else None)
 

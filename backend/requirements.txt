@@ -14,5 +14,6 @@ PyJWT==2.10.1
 httpx==0.28.0
 psutil==6.1.0
 telnetlib3==4.0.3
+wasmtime==51.0.0
 pytest==8.3.0
 pytest-asyncio==0.25.0

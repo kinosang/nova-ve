@@ -923,6 +923,65 @@ export interface LabDefaults {
   link_style: LinkStyle;
 }
 
+export type WirelessMode = 'fixed' | 'distance';
+export type WirelessTransport = 'ethernet' | 'vwifi-ath9k' | 'wasm';
+export type WirelessAttachment = 'ethernet' | 'vwifi-ath9k' | 'virtio-serial';
+export type WirelessRole = 'ap' | 'sta';
+export type WirelessSecurity = 'open' | 'wpa2';
+type WirelessInput = 'ssid' | 'channel' | 'security' | 'psk';
+
+export interface WirelessEndpoint {
+  id: string;
+  profile: string;
+  profile_digest: string;
+  transport: WirelessTransport;
+  role: WirelessRole;
+  attachment: WirelessAttachment;
+  receive: 'fixed' | 'guest';
+  inputs: WirelessInput[];
+  seed_trigger: 'ssid' | null;
+  required_inputs: WirelessInput[];
+  interface_index?: number;
+  frequency?: number;
+}
+
+export interface WirelessDomainMember {
+  node_id: number;
+  endpoint: string;
+  ssid?: string;
+  channel?: number;
+  security?: WirelessSecurity;
+  psk_saved?: boolean;
+  psk?: string;
+  clear_psk?: boolean;
+}
+
+export interface WirelessDomain {
+  id: string;
+  name: string;
+  mode: WirelessMode;
+  meters_per_unit: number;
+  members: WirelessDomainMember[];
+}
+
+export interface WirelessEndpointStatus {
+  transport: boolean;
+  frames: number;
+  signal_dbm?: number;
+  last_frame_at?: number;
+  signal_source?: string;
+  associated?: boolean;
+  revision?: number;
+  error?: string;
+}
+
+export interface WirelessSnapshot {
+  wireless_domains: WirelessDomain[];
+  revision?: number | null;
+  available: Record<string, WirelessEndpoint[]>;
+  status: Record<string, WirelessEndpointStatus>;
+}
+
 export interface LabData {
   schema: 2;
   id: string;
@@ -932,6 +991,7 @@ export interface LabData {
   networks: Record<string, Network>;
   links: Link[];
   defaults: LabDefaults;
+  wireless_domains?: WirelessDomain[];
   textobjects?: unknown[];
   lineobjects?: unknown[];
   pictures?: unknown[];
@@ -1339,4 +1399,5 @@ export interface LabMeta {
   lock: boolean;
   sat?: string | null;
   shared?: string[];
+  wireless_domains?: WirelessDomain[];
 }

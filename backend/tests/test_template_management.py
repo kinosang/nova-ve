@@ -1,5 +1,7 @@
 from base64 import b64decode
+from hashlib import sha256
 from io import BytesIO
+import json
 import os
 from pathlib import Path
 import struct
@@ -585,6 +587,7 @@ def test_builtin_iol_template_matches_imported_i86bi_linux_folders(
 @pytest.mark.parametrize(
     ("template_key", "matching", "other"),
     [
+
         ("winserver", ["WinServer-2019"], ["win-11-x64", "backup-winserver-2019"]),
         ("win", ["win-11-x64", "Win10-rs5-ltsc"], ["winserver-2019"]),
         ("vios", ["iosv-159-3", "vios-15.5"], ["iosvl2-2020", "viosl2-15.2"]),
@@ -818,3 +821,687 @@ def test_builtin_fortinet_management_templates_default_to_vendor_minimum_ram(
     assert definitions["fortianalyzer"].ram == 8192
     assert definitions["fortiadc"].ram == 4096
     assert definitions["fortiweb"].ram == 4096
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ethernet, expected_ports", [(None, ["wired0"]), (2, ["wired0", "eth1"])])
+async def test_native_radio_nodes_expose_only_wired_ethernet_ports(prepared_template_data, ethernet, expected_ports):
+    settings = prepared_template_data
+    _write_text(settings.TEMPLATES_DIR / "qemu" / "native-radio.yml", """type: qemu
+name: Native radio
+image_aliases: ["native-radio-*"]
+ethernet: 1
+interface_naming:
+  explicit: [wired0]
+extras:
+  wireless_endpoints:
+    - {id: radio0, profile: 'builtin:vwifi-ath9k@1', role: ap}
+""")
+    _write_text(settings.IMAGES_DIR / "qemu" / "native-radio-1" / "virtioa.qcow2", "image")
+    response = await labs.create_node_from_template(
+        "demo.json",
+        NodeFromTemplate(
+            template_type="qemu", template_key="native-radio", name="Native radio", image="native-radio-1",
+            ethernet=ethernet,
+        ),
+        current_user=SimpleNamespace(username="admin", role="admin"),
+    )
+
+    assert response["code"] == 200
+    assert [port["name"] for port in response["data"]["interfaces"]] == expected_ports
+
+
+def test_wireless_version_rules_select_first_match(patched_template_settings):
+    from app.services import wireless
+
+    _write_text(
+        patched_template_settings.TEMPLATES_DIR / "qemu" / "unit.yml",
+        """type: qemu
+extras:
+  wireless_endpoints:
+    - {id: fallback, profile: 'builtin:vwifi-ath9k@1', role: sta}
+wireless_endpoint_versions:
+  - image_aliases: ["unit-1-*"]
+    wireless_endpoints:
+      - {id: first, profile: 'builtin:vwifi-ath9k@1', role: ap}
+  - image_aliases: ["unit-*"]
+    wireless_endpoints:
+      - {id: broad, profile: 'builtin:vwifi-ath9k@1', role: sta}
+""",
+    )
+    base = {"type": "qemu", "template": "unit", "ethernet": 1}
+    for image, expected in [("unit-1-3", ("first", "ap")), ("unit-2-1", ("broad", "sta")), (None, ("fallback", "sta"))]:
+        ep, = wireless.endpoints({**base, "image": image})
+        assert (ep["id"], ep["role"]) == expected
+
+
+def test_native_radio_does_not_reserve_wired_ports(patched_template_settings):
+    from app.services import wireless
+
+    _write_text(patched_template_settings.TEMPLATES_DIR / "qemu" / "native-radio.yml", """type: qemu
+ethernet: 4
+extras:
+  wireless_endpoints:
+    - {id: radio0, profile: 'builtin:vwifi-ath9k@1', role: ap}
+""")
+    lab = {"nodes": {"1": {"type": "qemu", "template": "native-radio", "ethernet": 4}},
+           "wireless_domains": [{"id": "net", "name": "Net", "members": [{"node_id": 1, "endpoint": "radio0"}]}]}
+    ep, = wireless.available_endpoints(lab)["1"]
+    assert (ep["id"], ep["profile"], ep["attachment"], ep["transport"], ep["receive"]) == (
+        "radio0", "builtin:vwifi-ath9k@1", "vwifi-ath9k", "vwifi-ath9k", "guest",
+    )
+    assert ep["inputs"] == []
+    assert "interface_index" not in ep
+    member, = wireless.members(lab, 1)
+    assert member["codec"] == {"kind": "vwifi"}
+    assert wireless.reserved_interfaces(lab, 1) == {}
+
+
+def _wireless_sources(settings, *, template_ref="template:same@1", image_ref="image:same@1"):
+    _write_text(
+        settings.TEMPLATES_DIR / "qemu" / "radio.yml",
+        f"""type: qemu
+image_aliases: ["radio-*"]
+ethernet: 3
+extras:
+  wireless_endpoints:
+    - {{id: local, profile: '{template_ref}', role: ap, interface_index: 1}}
+    - {{id: image, profile: '{image_ref}', role: ap, interface_index: 2}}
+""",
+    )
+    return (
+        settings.TEMPLATES_DIR / "qemu" / "radio" / "wireless_profiles",
+        settings.IMAGES_DIR / "qemu" / "radio-1" / "wireless_profiles",
+    )
+
+
+def _ethernet_profile(*, ethertype=0x88B5, seed=None):
+    return {
+        "attachment": "ethernet",
+        "transport": "ethernet",
+        "receive": "fixed",
+        "default_frequency": 2412,
+        "codec": {
+            "kind": "ethernet",
+            "format": "sample",
+            "ethertype": ethertype,
+            "header_length": 16,
+            "frequency": {"source": "mhz", "offset": 14, "size": 2, "endian": "big"},
+            "check_beacon": False,
+        },
+        "roles": {"ap": {"inputs": ["ssid"] if seed else [], "seed": seed or {"renderer": "none"}}},
+    }
+
+
+def _wireless_profile_lab(image="radio-1"):
+    return {
+        "nodes": {"1": {"type": "qemu", "template": "radio", "image": image, "ethernet": 3}},
+        "wireless_domains": [{
+            "id": "radios",
+            "name": "Radios",
+            "members": [{"node_id": 1, "endpoint": "local"}, {"node_id": 1, "endpoint": "image"}],
+        }],
+    }
+
+
+@pytest.fixture
+def wasm_module():
+    from wasmtime import wat2wasm
+
+    def build(event_result=0):
+        return bytes(wat2wasm(f"""
+            (module (memory (export "memory") 1 1)
+                (func (export "buffer") (result i32) i32.const 0)
+                (func (export "event") (param i32 i32 i32) (result i32) i32.const {event_result}))
+        """))
+
+    return build
+
+
+def _wasm_ethernet_profile():
+    return {
+        "attachment": "ethernet",
+        "transport": "wasm",
+        "receive": "guest",
+        "codec": {"kind": "wasm", "abi": 1, "module": "radio.wasm"},
+        "roles": {"ap": {"inputs": [], "seed": {"renderer": "none"}}},
+    }
+
+
+@pytest.mark.parametrize(("scope", "changed_index"), [("template", 0), ("image", 1)])
+def test_wasm_replacement_changes_only_the_selected_profile_and_boot_intent(
+    patched_template_settings, wasm_module, scope, changed_index,
+):
+    from app.services import wireless
+    from app.services.cluster import wireless_start
+
+    directories = _wireless_sources(patched_template_settings)
+    original = wasm_module()
+    for directory in directories:
+        _write_text(directory / "same@1.json", json.dumps(_wasm_ethernet_profile()))
+        (directory / "radio.wasm").write_bytes(original)
+    lab = _wireless_profile_lab()
+    before = wireless.members(lab, 1)
+    assert before[changed_index]["codec"] == {
+        "kind": "wasm", "abi": 1, "module": "radio.wasm", "sha256": sha256(original).hexdigest(),
+    }
+    assert before[changed_index]["_wasm"] == original
+    assert before[changed_index]["profile"] == f"{scope}:same@1"
+    initial_intent = wireless_start.intent(before, "host")
+
+    updated = wasm_module(1)
+    (directories[changed_index] / "radio.wasm").write_bytes(updated)
+    after = wireless.members(lab, 1)
+    assert after[changed_index]["codec"]["sha256"] == sha256(updated).hexdigest()
+    assert after[changed_index]["profile_digest"] != before[changed_index]["profile_digest"]
+    assert after[1 - changed_index]["profile_digest"] == before[1 - changed_index]["profile_digest"]
+    assert wireless_start.intent(after, "host")["digest"] != initial_intent["digest"]
+    assert wireless_start.intent(
+        [{k: v for k, v in member.items() if k != "_wasm"} for member in after], "host",
+    ) == wireless_start.intent(after, "host")
+
+
+def test_wireless_resource_names_include_all_validated_roles_not_unrelated_files(tmp_path, wasm_module):
+    from app.services import wireless_profiles
+
+    profile = _wasm_ethernet_profile()
+    profile["roles"]["sta"] = {
+        "inputs": ["ssid", "channel"],
+        "seed": {"renderer": "files", "trigger": "ssid", "files": {"network.json": "station.in"}},
+    }
+    _write_text(tmp_path / "wireless_profiles" / "sample@1.json", json.dumps(profile))
+    _write_text(tmp_path / "wireless_profiles" / "station.in", r'{"channel":"\u0024{channel}"}')
+    _write_text(tmp_path / "wireless_profiles" / "unused.in", "unreferenced")
+    (tmp_path / "wireless_profiles" / "radio.wasm").write_bytes(wasm_module())
+    directory = (tmp_path, ("wireless_profiles",))
+    resources = {"earlier@1.json"}
+
+    rule = wireless_profiles.resolve("template:sample@1", "ap", directory, resources=resources)
+    assert rule["seed"] == {"renderer": "none"}
+    assert resources == {"earlier@1.json", "sample@1.json", "station.in", "radio.wasm"}
+    assert wireless_profiles.resolve("template:sample@1", "sta", directory)["seed"]["required_inputs"] == ["channel"]
+
+
+@pytest.mark.parametrize(
+    ("attachment", "fields", "error"),
+    [
+        ("ethernet", {"ports": []}, "ports"),
+        ("ethernet", {"sha256": "0" * 64}, "sha256"),
+        ("ethernet", {"module": "../radio.wasm"}, "module"),
+        ("ethernet", {"module": "radio.cfg"}, "module"),
+        ("ethernet", {"abi": True}, "abi"),
+        ("ethernet", {"abi": 2}, "abi"),
+        ("virtio-serial", {}, "ports"),
+        ("virtio-serial", {"ports": []}, "ports"),
+        ("virtio-serial", {"ports": ["one", "two", "three"]}, "ports"),
+        ("virtio-serial", {"ports": ["radio", "radio"]}, "ports"),
+        ("virtio-serial", {"ports": [".radio"]}, "ports"),
+        ("virtio-serial", {"ports": ["radio,server=off"]}, "ports"),
+        ("virtio-serial", {"ports": ["r" * 32]}, "ports"),
+    ],
+)
+def test_wasm_profiles_reject_invalid_codec_declarations(tmp_path, wasm_module, attachment, fields, error):
+    from app.services import wireless_profiles
+
+    profile = _wasm_ethernet_profile()
+    profile["attachment"] = attachment
+    profile["codec"].update(fields)
+    _write_text(tmp_path / "wireless_profiles" / "sample@1.json", json.dumps(profile))
+    (tmp_path / "wireless_profiles" / "radio.wasm").write_bytes(wasm_module())
+    resources = {"prior@1.json"}
+    with pytest.raises(ValueError, match=error):
+        wireless_profiles.resolve(
+            "template:sample@1", "ap", (tmp_path, ("wireless_profiles",)), resources=resources,
+        )
+    assert resources == {"prior@1.json"}
+
+
+@pytest.mark.parametrize(
+    ("data", "error"),
+    [
+        (b"not a module", "module"),
+        (b"\0asm\x01\0\0\0", "module"),
+        (b"\0" * (512 * 1024 + 1), "oversized"),
+    ],
+    ids=["not-wasm", "missing-abi", "oversized"],
+)
+def test_wasm_profiles_reject_bad_module_content(tmp_path, data, error):
+    from app.services import wireless_profiles
+
+    _write_text(tmp_path / "wireless_profiles" / "sample@1.json", json.dumps(_wasm_ethernet_profile()))
+    (tmp_path / "wireless_profiles" / "radio.wasm").write_bytes(data)
+    with pytest.raises(ValueError, match=error) as raised:
+        wireless_profiles.resolve("template:sample@1", "ap", (tmp_path, ("wireless_profiles",)))
+    assert str(tmp_path) not in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    ("attachment", "transport"),
+    [("virtio-serial", "virtio-serial"), ("vwifi-ath9k", "wasm"), ("ethernet", "virtio-serial")],
+)
+def test_wasm_transport_cannot_be_used_with_incompatible_attachments(tmp_path, attachment, transport):
+    from app.services import wireless_profiles
+
+    profile = _wasm_ethernet_profile()
+    profile.update(attachment=attachment, transport=transport)
+    _write_text(tmp_path / "wireless_profiles" / "sample@1.json", json.dumps(profile))
+
+    with pytest.raises(ValueError, match="transport is incompatible"):
+        wireless_profiles.resolve("template:sample@1", "ap", (tmp_path, ("wireless_profiles",)))
+
+
+def test_wasm_profiles_reject_directories_outside_the_managed_root(tmp_path, wasm_module):
+    from app.services import wireless_profiles
+
+    managed = tmp_path / "managed"
+    managed.mkdir()
+    outside = tmp_path / "wireless_profiles"
+    _write_text(outside / "sample@1.json", json.dumps(_wasm_ethernet_profile()))
+    (outside / "radio.wasm").write_bytes(wasm_module())
+
+    with pytest.raises(ValueError, match="declaration"):
+        wireless_profiles.resolve("template:sample@1", "ap", (managed, ("..", outside.name)))
+
+
+def test_wasm_profiles_reject_even_a_valid_linked_module(tmp_path, wasm_module):
+    from app.services import wireless_profiles
+
+    directory = tmp_path / "wireless_profiles"
+    _write_text(directory / "sample@1.json", json.dumps(_wasm_ethernet_profile()))
+    outside = tmp_path / "radio.wasm"
+    outside.write_bytes(wasm_module())
+    try:
+        (directory / "radio.wasm").symlink_to(outside)
+    except OSError as exc:
+        pytest.skip(f"test filesystem cannot create symlinks: {exc}")
+
+    with pytest.raises(ValueError, match="module"):
+        wireless_profiles.resolve("template:sample@1", "ap", (tmp_path, ("wireless_profiles",)))
+
+
+def test_wireless_profile_sources_isolate_same_id_and_digest_includes_seed_resources(patched_template_settings):
+    from app.services import wireless
+
+    template_dir, image_dir = _wireless_sources(patched_template_settings)
+    profile = _ethernet_profile(seed={"renderer": "files", "trigger": "ssid", "files": {"radio.cfg": "radio.in"}})
+    _write_text(template_dir / "same@1.json", json.dumps(profile))
+    _write_text(image_dir / "same@1.json", json.dumps(_ethernet_profile(ethertype=0x88B6)))
+    resource = template_dir / "radio.in"
+    _write_text(resource, "network=${ssid}\n")
+    lab = _wireless_profile_lab()
+
+    local, image = wireless.members(lab, 1)
+    assert (local["profile"], local["codec"]["ethertype"], local["seed"]["files"]) == (
+        "template:same@1", 0x88B5, {"radio.cfg": "network=${ssid}\n"}
+    )
+    assert (image["profile"], image["codec"]["ethertype"], image["seed"]) == (
+        "image:same@1", 0x88B6, {"renderer": "none"}
+    )
+    public_local, _ = wireless.available_endpoints(lab)["1"]
+    assert public_local["inputs"] == ["ssid"]
+    assert public_local["seed_trigger"] == "ssid"
+    assert public_local["required_inputs"] == []
+    assert not {"codec", "seed", "files"} & public_local.keys()
+    assert "radio.in" not in repr(public_local)
+
+    _write_text(template_dir / "same@1.json", json.dumps(profile, indent=2, sort_keys=True))
+    assert wireless.members(lab, 1)[0]["profile_digest"] == local["profile_digest"]
+    _write_text(resource, "network-name=${ssid}\n")
+    changed, unchanged = wireless.members(lab, 1)
+    assert changed["profile_digest"] != local["profile_digest"]
+    assert unchanged["profile_digest"] == image["profile_digest"]
+
+    resource.unlink()
+    with pytest.raises(ValueError, match="resource"):
+        wireless.members(lab, 1)
+    lab["nodes"]["2"] = {"type": "qemu", "template": "plain", "ethernet": 1}
+    assert wireless.members(lab, 2) == []
+
+
+def test_user_template_discovery_leaves_wireless_seed_resources_opaque(patched_template_settings, tmp_path):
+    from app.services import wireless
+
+    root = patched_template_settings.USER_TEMPLATES_DIR = tmp_path / "user_templates"
+    _write_text(root / "qemu" / "router.yml", """type: qemu
+ethernet: 1
+extras:
+  wireless_endpoints:
+    - {id: radio0, profile: 'template:seed@1', role: ap, interface_index: 0}
+""")
+    source = root / "qemu" / "router" / "wireless_profiles"
+    seed = {"renderer": "files", "trigger": "ssid", "files": {"flag.json": "flag.json", "ap.json": "ap.yml"}}
+    _write_text(source / "seed@1.json", json.dumps(_ethernet_profile(seed=seed)))
+    _write_text(source / "flag.json", "true\n")
+    _write_text(source / "ap.yml", '{"type":"qemu","network":"${ssid}"}\n')
+
+    assert set(TemplateService().list_templates("qemu")) == {"router"}
+    node = {"type": "qemu", "template": "router", "ethernet": 1}
+    assert wireless.endpoints(node)[0]["seed"]["files"] == {
+        "flag.json": "true\n", "ap.json": '{"type":"qemu","network":"${ssid}"}\n',
+    }
+
+
+
+def test_files_profile_lists_required_inputs_without_showing_seed_content(patched_template_settings):
+    from app.services import wireless
+
+    template_dir, image_dir = _wireless_sources(patched_template_settings)
+    profile = _ethernet_profile(seed={"renderer": "files", "trigger": "ssid", "files": {"ap.cfg": "ap.in"}})
+    profile["roles"]["ap"]["inputs"] = ["ssid", "psk", "security", "channel"]
+    _write_text(template_dir / "same@1.json", json.dumps(profile))
+    _write_text(template_dir / "ap.in", "wifi=${ssid}\nchannel=${channel}\nsecret=${psk}\n")
+    _write_text(image_dir / "same@1.json", json.dumps(_ethernet_profile()))
+
+    public, _ = wireless.available_endpoints(_wireless_profile_lab())["1"]
+    assert public["seed_trigger"] == "ssid"
+    assert public["required_inputs"] == ["channel", "security", "psk"]
+    assert "seed" not in public
+
+
+def test_template_and_image_declarations_drive_the_same_bounded_codec(patched_template_settings):
+    from app.services import wireless
+    from app.services.runtime.wifi_frames import EthernetCodec
+    from app.services.runtime.wifi_wire import RadioFrame
+
+    template_dir, image_dir = _wireless_sources(patched_template_settings)
+    _write_text(template_dir / "same@1.json", json.dumps(_ethernet_profile(ethertype=0x88B5)))
+    _write_text(image_dir / "same@1.json", json.dumps(_ethernet_profile(ethertype=0x88B6)))
+    dot11 = bytes.fromhex("08000000 ffffffffffff 005000000001 ffffffffffff 0000")
+    member_pair = wireless.members(_wireless_profile_lab(), 1)
+    for member, ether_type in zip(member_pair, (b"\x88\xb5", b"\x88\xb6"), strict=True):
+        codec = EthernetCodec(member["codec"], member["frequency"])
+        header = b"\xff" * 6 + bytes.fromhex("005000000001") + ether_type + b"\x09\x6c"
+        assert codec.encode(RadioFrame(dot11, 2412)) == header + dot11
+        received = codec.decode(header + dot11)
+        assert (received.frame, received.frequency) == (dot11, 2412)
+
+
+@pytest.mark.parametrize(
+    ("target", "value", "error"),
+    [
+        ("profile", "template:same@1", "unsupported field"),
+        ("roles", {"sta": {"inputs": [], "seed": {"renderer": "none"}}}, "role"),
+        ("codec.frequency.offset", 15, "offset"),
+        ("codec.frequency.offset", 12, "offset"),
+        ("codec.frequency.size", 1, "size"),
+        ("codec.frequency.endian", "native", "endian"),
+        ("codec.header_length", 8192, "header_length"),
+        ("codec.header_hex", "00", "header_hex"),
+        ("default_frequency", 1, "frequency"),
+        ("roles.ap.seed", {"renderer": "files", "trigger": "ssid", "files": {"../radio.cfg": "radio.in"}}, "filename"),
+        ("roles.ap.seed", {"renderer": "files", "trigger": "ssid", "files": {"radio.cfg": "../radio.in"}}, "resource"),
+        ("roles.ap.seed", {"renderer": "files", "trigger": "ssid",
+                           "files": {"radio.cfg": "radio.in", "RADIO.CFG": "radio.in"}}, "filename"),
+    ],
+)
+def test_wireless_profile_rejects_unbounded_or_executable_declarations(patched_template_settings, target, value, error):
+    from app.services import wireless
+
+    template_dir, image_dir = _wireless_sources(patched_template_settings)
+    profile = _ethernet_profile()
+    if target == "roles.ap.seed":
+        profile["roles"]["ap"]["inputs"] = ["ssid"]
+    fields = target.split(".")
+    obj = profile
+    for field in fields[:-1]:
+        obj = obj[field]
+    obj[fields[-1]] = value
+    _write_text(template_dir / "same@1.json", json.dumps(profile))
+    _write_text(template_dir / "radio.in", "network=${ssid}\n")
+    _write_text(image_dir / "same@1.json", json.dumps(_ethernet_profile()))
+    with pytest.raises(ValueError, match=error):
+        wireless.members(_wireless_profile_lab(), 1)
+
+
+@pytest.mark.parametrize("target", ["directory", "definition", "resource"])
+def test_wireless_source_files_and_directories_cannot_be_linked(patched_template_settings, tmp_path, target):
+    from app.services import wireless
+
+    template_dir, image_dir = _wireless_sources(patched_template_settings)
+    _write_text(template_dir / "same@1.json", json.dumps(_ethernet_profile()))
+    outside = tmp_path / "outside" / "wireless_profiles"
+    profile = _ethernet_profile(seed={"renderer": "files", "trigger": "ssid", "files": {"radio.cfg": "radio.in"}})
+    _write_text(outside / "same@1.json", json.dumps(profile))
+    _write_text(outside / "radio.in", "network=${ssid}\n")
+    try:
+        if target == "directory":
+            image_dir.parent.parent.mkdir(parents=True, exist_ok=True)
+            image_dir.parent.symlink_to(outside.parent, target_is_directory=True)
+        else:
+            image_dir.mkdir(parents=True)
+            if target == "definition":
+                _write_text(image_dir / "radio.in", "network=${ssid}\n")
+                (image_dir / "same@1.json").symlink_to(outside / "same@1.json")
+            else:
+                _write_text(image_dir / "same@1.json", json.dumps(profile))
+                (image_dir / "radio.in").symlink_to(outside / "radio.in")
+    except OSError as exc:
+        pytest.skip(f"test filesystem cannot create symlinks: {exc}")
+    with pytest.raises(ValueError, match="image:same@1"):
+        wireless.members(_wireless_profile_lab(), 1)
+
+
+def test_template_profile_refs_cannot_reserve_the_same_port(patched_template_settings):
+    _wireless_sources(patched_template_settings)
+    template = patched_template_settings.TEMPLATES_DIR / "qemu" / "radio.yml"
+    text = template.read_text(encoding="utf-8")
+    _write_text(template, text.replace("interface_index: 2", "interface_index: 1"))
+    with pytest.raises(TemplateError, match="interface_index 1 is already reserved"):
+        TemplateService().list_templates("qemu")
+
+
+def test_wireless_profile_refuses_a_linked_template_source(patched_template_settings, tmp_path):
+    from app.services import wireless
+
+    template_dir, image_dir = _wireless_sources(patched_template_settings)
+    _write_text(template_dir / "same@1.json", json.dumps(_ethernet_profile()))
+    _write_text(image_dir / "same@1.json", json.dumps(_ethernet_profile()))
+    source = patched_template_settings.TEMPLATES_DIR / "qemu" / "radio.yml"
+    outside = tmp_path / "outside.yml"
+    source.replace(outside)
+    try:
+        source.symlink_to(outside)
+    except OSError as exc:
+        pytest.skip(f"test filesystem cannot create symlinks: {exc}")
+    with pytest.raises(ValueError, match="managed template"):
+        wireless.members(_wireless_profile_lab(), 1)
+
+
+def test_wireless_profile_rejects_template_reference_traversal(patched_template_settings):
+    _wireless_sources(patched_template_settings, template_ref="template:../same@1")
+    with pytest.raises(TemplateError, match="profile"):
+        TemplateService().list_templates("qemu")
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["network=${undeclared}\n", "network=${ssid.name}\n", "network=${ssid\n", "\0", "x" * 65537],
+)
+def test_wireless_profile_rejects_invalid_seed_resource_content(patched_template_settings, text):
+    from app.services import wireless
+
+    template_dir, _ = _wireless_sources(patched_template_settings)
+    profile = _ethernet_profile(seed={"renderer": "files", "trigger": "ssid", "files": {"radio.cfg": "radio.in"}})
+    _write_text(template_dir / "same@1.json", json.dumps(profile))
+    _write_text(template_dir / "radio.in", text)
+    with pytest.raises(ValueError, match="resource"):
+        wireless.members(_wireless_profile_lab(), 1)
+
+
+@pytest.mark.parametrize(
+    ("output", "text"),
+    [
+        ("data.json", '{"${ssid}":"unsafe key"}'),
+        ("data.json", '{"value":${ssid}}'),
+        ("data.json", '{"value":"${ssid}","value":"duplicate"}'),
+        ("data.json", '{"number":NaN}'),
+        ("data.json", '{"number":1e999}'),
+        ("data.json", "[" * 35 + '"${ssid}"' + "]" * 35),
+        ("radio.cfg", "network=${ssid}; other\n"),
+        ("radio.txt", "not static key=value syntax\n"),
+        ("radio.sh", "echo unsafe\n"),
+    ],
+)
+def test_seed_resources_reject_unsupported_formats_before_launch(patched_template_settings, output, text):
+    from app.services import wireless
+
+    template_dir, image_dir = _wireless_sources(patched_template_settings)
+    profile = _ethernet_profile(seed={"renderer": "files", "trigger": "ssid", "files": {output: "radio.in"}})
+    _write_text(template_dir / "same@1.json", json.dumps(profile))
+    _write_text(template_dir / "radio.in", text)
+    _write_text(image_dir / "same@1.json", json.dumps(_ethernet_profile()))
+    with pytest.raises(ValueError, match="seed"):
+        wireless.members(_wireless_profile_lab(), 1)
+
+
+def test_json_seed_discovers_escaped_placeholders_as_dependencies(patched_template_settings):
+    from app.services import wireless
+
+    template_dir, image_dir = _wireless_sources(patched_template_settings)
+    profile = _ethernet_profile(seed={"renderer": "files", "trigger": "ssid", "files": {"radio.json": "radio.in"}})
+    profile["roles"]["ap"]["inputs"].append("channel")
+    _write_text(template_dir / "same@1.json", json.dumps(profile))
+    _write_text(template_dir / "radio.in", r'{"channel":"\u0024{channel}"}')
+    _write_text(image_dir / "same@1.json", json.dumps(_ethernet_profile()))
+    public, _ = wireless.available_endpoints(_wireless_profile_lab())["1"]
+    assert public["required_inputs"] == ["channel"]
+
+
+@pytest.mark.parametrize("override", [False, True])
+def test_fixed_channel_codecs_reject_unrepresentable_frequencies_but_mhz_codecs_accept_them(
+    patched_template_settings, override,
+):
+    from app.services import wireless
+
+    template_dir, image_dir = _wireless_sources(patched_template_settings)
+    profile = _ethernet_profile()
+    if override:
+        source = patched_template_settings.TEMPLATES_DIR / "qemu" / "radio.yml"
+        _write_text(source, source.read_text(encoding="utf-8").replace("interface_index: 1", "interface_index: 1, frequency: 5955"))
+    else:
+        profile["default_frequency"] = 5955
+    _write_text(image_dir / "same@1.json", json.dumps(_ethernet_profile()))
+    path = template_dir / "same@1.json"
+    _write_text(path, json.dumps(profile))
+    mhz, _ = wireless.members(_wireless_profile_lab(), 1)
+    assert mhz["frequency"] == 5955
+    profile["codec"]["frequency"]["source"] = "channel"
+    _write_text(path, json.dumps(profile))
+    with pytest.raises(ValueError, match="802.11 channel"):
+        wireless.members(_wireless_profile_lab(), 1)
+
+
+def test_image_reference_cannot_select_a_different_profile_from_the_boot_image(patched_template_settings):
+    from app.services import wireless
+
+    template_dir, image_dir = _wireless_sources(patched_template_settings)
+    _write_text(template_dir / "same@1.json", json.dumps(_ethernet_profile()))
+    _write_text(image_dir / "same@1.json", json.dumps(_ethernet_profile(ethertype=0x88B6)))
+    other = image_dir.parent.parent / " radio-1" / "wireless_profiles"
+    _write_text(other / "same@1.json", json.dumps(_ethernet_profile(ethertype=0x88B7)))
+
+    _, boot = wireless.members(_wireless_profile_lab(), 1)
+    assert boot["codec"]["ethertype"] == 0x88B6
+    with pytest.raises(ValueError, match="matching managed image"):
+        wireless.members(_wireless_profile_lab(" radio-1"), 1)
+
+
+@pytest.mark.parametrize("image", ["../other", "other"])
+def test_wireless_image_profiles_cannot_select_unmanaged_or_unrelated_images(
+    patched_template_settings, image
+):
+    from app.services import wireless
+
+    template_dir, _ = _wireless_sources(patched_template_settings)
+    _write_text(template_dir / "same@1.json", json.dumps(_ethernet_profile()))
+    for location in (patched_template_settings.IMAGES_DIR, patched_template_settings.IMAGES_DIR / "qemu"):
+        _write_text(location / "other" / "wireless_profiles" / "same@1.json", json.dumps(_ethernet_profile()))
+    with pytest.raises(ValueError, match="managed image"):
+        wireless.members(_wireless_profile_lab(image), 1)
+
+
+def test_template_service_rejects_invalid_wireless_endpoint_versions(monkeypatch, template_settings):
+    """Unit: malformed wireless_endpoint_versions rules fail validation at template load."""
+    from app.services.template_service import invalidate_template_cache
+
+    monkeypatch.setattr("app.services.template_service.get_settings", lambda: template_settings)
+    _write_text(
+        template_settings.TEMPLATES_DIR / "qemu" / "bad-version-rule.yml",
+        """type: qemu
+name: Bad Version Rule
+ethernet: 1
+wireless_endpoint_versions:
+  - image_aliases: []
+    wireless_endpoints:
+      - id: radio0
+        profile: 'builtin:vwifi-ath9k@1'
+        role: ap
+""",
+    )
+    invalidate_template_cache()
+    with pytest.raises(TemplateError, match="image_aliases"):
+        TemplateService().list_templates("qemu")
+
+
+@pytest.mark.parametrize("template_type", ["docker", "iol", "dynamips"])
+def test_template_service_rejects_wireless_endpoints_on_non_qemu_templates(
+    monkeypatch, template_settings, template_type
+):
+    """Unit: wireless endpoint declarations are rejected on non-QEMU standalone templates."""
+    from app.services.template_service import invalidate_template_cache
+
+    monkeypatch.setattr("app.services.template_service.get_settings", lambda: template_settings)
+    _write_text(
+        template_settings.TEMPLATES_DIR / template_type / "bad-wireless.yml",
+        f"""type: {template_type}
+name: Bad Wireless
+ethernet: 2
+extras:
+  wireless_endpoints:
+    - id: radio0
+      profile: 'template:radio@1'
+      role: ap
+      interface_index: 1
+""",
+    )
+    invalidate_template_cache()
+    with pytest.raises(TemplateError, match="only supported on qemu templates"):
+        TemplateService().list_templates(template_type)
+
+
+def test_template_service_rejects_wireless_endpoints_on_non_qemu_paired_children(
+    monkeypatch, template_settings
+):
+    """Unit: paired template pre-flight and synthetic child loader reject non-QEMU wireless endpoints."""
+    from app.services.template_service import invalidate_template_cache
+
+    user_dir = template_settings.TEMPLATES_DIR.parent / "user_templates"
+    user_dir.mkdir(parents=True, exist_ok=True)
+    template_settings.USER_TEMPLATES_DIR = user_dir
+    monkeypatch.setattr("app.services.template_service.get_settings", lambda: template_settings)
+
+    (user_dir / "bad-paired-wireless.yml").write_text(
+        """kind: paired
+name: Bad Paired Wireless
+nodes:
+  - id: container
+    kind: docker
+    image: alpine:latest
+    ethernet: 2
+    extras:
+      wireless_endpoints:
+        - id: radio0
+          profile: 'template:radio@1'
+          role: sta
+          interface_index: 1
+links: []
+""",
+        encoding="utf-8",
+    )
+    invalidate_template_cache()
+    service = TemplateService()
+    paired = service.get_paired_user_template("bad-paired-wireless")
+    reason = service.paired_template_invalid_reason("bad-paired-wireless", paired)
+    assert reason is not None
+    assert "only supported on qemu templates" in reason
+    assert "bad-paired-wireless__container" not in service.list_templates("docker")

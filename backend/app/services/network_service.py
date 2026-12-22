@@ -1361,9 +1361,21 @@ def _reconcile_qemu_nic_link_state(
         node_connected = connected.get(node_id, set())
         # #438: a link's control record can hold a connected NIC's carrier down.
         from app.services.lab_link_runtime import held_down_interfaces
+        from app.services import wireless
+
+        wireless_indices = set(wireless.reserved_interfaces(lab_data, node_id))
+        wireless_rt = runtime.get("wireless")
+        if isinstance(wireless_rt, dict):
+            wireless_indices.update(
+                int(ep["interface_index"])
+                for ep in (wireless_rt.get("endpoints") or [])
+                if isinstance(ep, dict) and "interface_index" in ep
+            )
 
         held_down = held_down_interfaces(lab_data, node_id)
         for index in range(ethernet):
+            if index in wireless_indices:
+                continue
             up = index in node_connected and index not in held_down
             reason = host_failures.get(index)
             if reason:

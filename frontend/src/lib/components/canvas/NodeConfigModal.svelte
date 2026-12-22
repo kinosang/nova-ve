@@ -13,8 +13,12 @@
     NodeData,
     PlacementHost,
     PlacementOptions,
+    WirelessDomain,
+    WirelessEndpoint,
+    WirelessEndpointStatus,
   } from '$lib/types';
   import { apiGetData, apiRequest } from '$lib/api';
+  import { labState } from '$lib/stores/labState';
   import { clusterEnabledStore, loadPlacementOptions, placementHostIdPayload, placementReasonLines, isClusterUnavailable } from '$lib/services/cluster';
   import { validateInterfaceNamingScheme } from '$lib/services/interfaceNaming';
   import { findNodeTemplate } from '$lib/services/nodeCatalogLoader';
@@ -94,6 +98,7 @@
 
   const dispatch = createEventDispatcher<{
     cancel: void;
+    'open-wireless': { nodeId: number; endpoint?: string };
     submit:
       | { mode: 'create'; payload: CreateSubmitPayload }
       | { mode: 'create-paired'; payload: CreatePairedSubmitPayload }
@@ -414,7 +419,7 @@
   // view, while informational and specialist groups wait behind a header that
   // says what they hold. `sectionOpen` is bound to each section, so a toggle
   // writes straight back here.
-  type SectionKey = 'general' | 'console' | 'iourc' | 'resources' | 'disks' | 'advanced' | 'options' | 'details';
+  type SectionKey = 'general' | 'console' | 'iourc' | 'resources' | 'disks' | 'advanced' | 'options' | 'details' | 'wireless';
   const DEFAULT_SECTION_OPEN: Record<SectionKey, boolean> = {
     general: true,
     console: true,
@@ -424,6 +429,7 @@
     advanced: false,
     options: false,
     details: false,
+    wireless: false,
   };
   let sectionOpen: Record<SectionKey, boolean> = { ...DEFAULT_SECTION_OPEN };
 
@@ -968,6 +974,32 @@
     selectedTemplate?.type === 'qemu' && mode === 'edit' && node ? 'Computed command' : null,
   ].filter(Boolean).join(', ');
 
+  $: nodeWirelessEndpoints = (
+    mode === 'edit' && node
+      ? ($labState.wirelessAvailable[String(node.id)] ?? [])
+      : []
+  ) as WirelessEndpoint[];
+  $: nodeWirelessAssignments = (() => {
+    const map = new Map<string, WirelessDomain>();
+    if (mode !== 'edit' || !node) return map;
+    for (const domain of $labState.wirelessDomains) {
+      for (const member of domain.members) {
+        if (member.node_id === node.id) {
+          map.set(member.endpoint, domain);
+        }
+      }
+    }
+    return map;
+  })();
+  $: wirelessHint =
+    nodeWirelessEndpoints.length === 0
+      ? 'no radios'
+      : `${nodeWirelessEndpoints.length} ${nodeWirelessEndpoints.length === 1 ? 'radio' : 'radios'}`;
+  $: wirelessNeedsAttention =
+    mode === 'edit' &&
+    node !== null &&
+    nodeWirelessEndpoints.some((ep) => Boolean(($labState.wirelessStatus[`${node.id}:${ep.id}`] as WirelessEndpointStatus | undefined)?.error));
+
   /**
    * F11 — the placement query counts the node's own reservation, so the
    * node's current host can read "unavailable" purely because of it. In
@@ -1000,7 +1032,7 @@
   let previewTokens: PreviewToken[] = [];
   let previewLoading = false;
   let previewRunning = false;
-  let previewError = false;
+  let previewError = '';
   let previewTimer: ReturnType<typeof setTimeout> | null = null;
 
   onDestroy(() => {
@@ -1013,7 +1045,7 @@
       previewLoading = false;
       return;
     }
-    previewError = false;
+    previewError = '';
     try {
       const data = await apiGetData<{ tokens: PreviewToken[]; running: boolean }>(
         `/labs/${labPath}/nodes/${node.id}/qemu-preview`,
@@ -1021,9 +1053,10 @@
       );
       previewTokens = data.tokens;
       previewRunning = data.running;
-    } catch {
+    } catch (error) {
       previewTokens = [];
-      previewError = true;
+      previewRunning = false;
+      previewError = error instanceof Error ? error.message : 'Preview unavailable.';
     } finally {
       previewLoading = false;
     }
@@ -1090,7 +1123,7 @@
   } else if (!open) {
     previewTokens = [];
     previewLoading = false;
-    previewError = false;
+    previewError = '';
     previewRunning = false;
   }
 </script>
@@ -1819,7 +1852,7 @@
                 {#if previewLoading}
                   <div class="text-[11px] text-slate-600">Loading…</div>
                 {:else if previewError}
-                  <div class="text-[11px] text-[color:var(--fg-danger-muted)]">Preview unavailable.</div>
+                  <div class="break-words text-[11px] text-[color:var(--fg-danger-muted)]">{previewError}</div>
                 {:else if previewTokens.length > 0}
                   <pre class="flex flex-wrap gap-x-1 gap-y-0.5 whitespace-pre-wrap break-all font-mono text-[11px] leading-relaxed">{#each previewTokens as tok}<span class={tok.source === 'actual' ? 'text-emerald-400' : tok.source === 'user' ? 'text-slate-200' : 'text-slate-500'}>{tok.token} </span>{/each}</pre>
                 {:else}
@@ -1886,6 +1919,73 @@
             </div>
             </div>
             </CollapsibleSection>
+
+            {#if mode === 'edit' && node && labPath}
+              <CollapsibleSection
+                title="Wireless"
+                bind:open={sectionOpen.wireless}
+                hint={wirelessHint}
+                attention={wirelessNeedsAttention}
+                testId="node-config-section-wireless"
+              >
+                {#if nodeWirelessEndpoints.length === 0}
+                  <p data-testid="node-wireless-empty" class="text-xs text-slate-400">
+                    No wireless endpoints on this node template.
+                  </p>
+                {:else}
+                  <div class="space-y-2.5">
+                    <ul class="space-y-2">
+                      {#each nodeWirelessEndpoints as ep (ep.id)}
+                        {@const assignedDomain = nodeWirelessAssignments.get(ep.id)}
+                        {@const epStatus = $labState.wirelessStatus[`${node.id}:${ep.id}`]}
+                        <li class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-950/60 px-3 py-2 text-xs">
+                          <div class="space-y-0.5">
+                            <div class="font-medium text-slate-100">
+                              <span class="font-mono">{ep.id}</span>
+                              <span class="ml-1.5 text-slate-400">{ep.role} · {ep.transport}</span>
+                              {#if typeof ep.interface_index === 'number'}
+                                <span class="ml-1 text-slate-400">· NIC {ep.interface_index}</span>
+                              {/if}
+                              {#if typeof ep.frequency === 'number'}
+                                <span class="ml-1 text-slate-400">· {ep.frequency} MHz</span>
+                              {/if}
+                            </div>
+                            <div class="break-all font-mono text-[11px] text-slate-400">{ep.profile}</div>
+                            <div class="text-[11px] text-slate-400">
+                              {#if assignedDomain}
+                                Domain: <span class="text-slate-200">{assignedDomain.name}</span> ({assignedDomain.mode})
+                              {:else}
+                                Unassigned
+                              {/if}
+                              {#if epStatus?.error}
+                                <span class="ml-2 text-red-300">· {epStatus.error}</span>
+                              {:else if epStatus?.transport}
+                                <span class="ml-2 text-slate-300">· Transport ready ({epStatus.frames} {epStatus.frames === 1 ? 'frame' : 'frames'})</span>
+                              {/if}
+                            </div>
+                          </div>
+                        </li>
+                      {/each}
+                    </ul>
+                    <div class="flex justify-end">
+                      <button
+                        type="button"
+                        data-testid="node-wireless-configure"
+                        class="rounded-full border border-blue-500/40 bg-blue-500/15 px-3 py-1.5 text-xs text-blue-100 transition hover:bg-blue-500/25"
+                        on:click={() =>
+                          node &&
+                          dispatch('open-wireless', {
+                            nodeId: node.id,
+                            endpoint: nodeWirelessEndpoints[0]?.id,
+                          })}
+                      >
+                        Configure wireless
+                      </button>
+                    </div>
+                  </div>
+                {/if}
+              </CollapsibleSection>
+            {/if}
             {/if}
           </div>
 

@@ -100,11 +100,13 @@ def auth_override():
 
 @pytest.fixture()
 def ws_recorder(monkeypatch):
-    recorded: list[tuple[str, str, dict]] = []
+    recorded: list[tuple[str, str, dict, str, str | None]] = []
 
-    async def fake_publish(lab_id, event_type, payload, rev=""):
-        recorded.append((lab_id, event_type, payload))
-        return SimpleNamespace(seq=len(recorded), type=event_type, rev=rev, payload=payload)
+    async def fake_publish(lab_id, event_type, payload, rev="", *, identity=None, guard=None):
+        recorded.append((lab_id, event_type, payload, rev, identity))
+        return SimpleNamespace(
+            seq=len(recorded), type=event_type, rev=rev, payload=payload, identity=identity,
+        )
 
     monkeypatch.setattr("app.services.ws_hub.ws_hub.publish", fake_publish)
     return recorded
@@ -134,8 +136,13 @@ async def test_layout_accepts_position_only(
     assert saved["viewport"]["zoom"] == 1.5
     assert saved["defaults"]["link_style"] == "bezier"
 
-    types = [t for _, t, _ in ws_recorder]
-    assert "layout_updated" in types
+    layout_events = [entry for entry in ws_recorder if entry[1] == "layout_updated"]
+    assert len(layout_events) == 1
+    lab_path, _event_type, payload, rev, identity = layout_events[0]
+    assert lab_path == lab_name
+    assert payload == {"node_ids": [1], "network_ids": [1], "revision": 1}
+    assert rev == "lab"
+    assert identity == "lab"
 
 
 @pytest.mark.asyncio

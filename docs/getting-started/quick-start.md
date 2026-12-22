@@ -40,6 +40,12 @@ Set any of these as env vars before piping into `sudo bash`:
 | `NOVA_VE_QEMU_RELEASE` | `v1.0.0` | `nova-ve-qemu` GitHub Release tag to pull the pack from |
 | `NOVA_VE_QEMU_VERSIONS` | `2.12.1 4.1.0 5.2.0 11.1.3` | QEMU versions to install side-by-side under `/opt/nova-ve/qemu/` |
 
+## Optional wireless simulation
+
+[Wireless domains](../user-guides/wireless.md) connect QEMU radio endpoints
+through an external medium. The standard install does not provide the
+medium, a radio-enabled QEMU build, or guest software.
+
 ## After install
 
 Open `http://<host>/` and log in with the admin credentials reported by the installer. See [First login](first-login.md).

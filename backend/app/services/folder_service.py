@@ -328,7 +328,27 @@ class FolderService:
             stage.rmdir()
             raise
         else:
+            def _cleanup_and_remove_stage() -> None:
+                from app.services import wireless
+                from app.services.lab_paths import read_canonical_lab
+
+                for lab_file in sorted(staged_folder.rglob("*.json")):
+                    if RECORDINGS_FOLDER in lab_file.relative_to(staged_folder).parts:
+                        continue
+                    data = read_canonical_lab(staged_folder, lab_file)
+                    if data is None or not isinstance(data.get("wireless_domains"), list):
+                        continue
+                    try:
+                        wireless.cleanup_lab_runtime(data)
+                    except Exception:
+                        logger.warning(
+                            "Could not clean up wireless runtime for deleted lab %s",
+                            lab_file.name,
+                            exc_info=True,
+                        )
+                shutil.rmtree(stage)
+
             try:
-                await asyncio.to_thread(shutil.rmtree, stage)
+                await asyncio.to_thread(_cleanup_and_remove_stage)
             except OSError:
                 logger.warning("Could not remove staged folder %s", stage.name, exc_info=True)

@@ -3,6 +3,7 @@
 
 import asyncio
 import json
+import threading
 from contextlib import asynccontextmanager
 
 import pytest
@@ -66,6 +67,49 @@ def signed(command, request):
 
 async def command_for(db):
     return await cluster_service.create_enrollment(db, actor="admin", name="", controller_url="http://c")
+
+
+@pytest.fixture
+def radio_node(cluster_env):
+    templates = cluster_env.settings.USER_TEMPLATES_DIR / "qemu"
+    templates.mkdir()
+    profiles = cluster_env.settings.IMAGES_DIR / "qemu" / "img" / "wireless_profiles"
+    profiles.mkdir(parents=True)
+    (profiles / "radio@1.json").write_text(json.dumps({
+        "attachment": "ethernet",
+        "transport": "ethernet",
+        "receive": "fixed",
+        "default_frequency": 2437,
+        "codec": {
+            "kind": "ethernet", "format": "sample", "ethertype": 0x88B5,
+            "header_length": 14, "frequency": {"source": "endpoint"}, "check_beacon": False,
+        },
+        "roles": {
+            "ap": {
+                "inputs": ["ssid", "channel", "security", "psk"],
+                "seed": {"renderer": "files", "trigger": "ssid", "files": {"radio.json": "ap.json"}},
+            },
+            "sta": {"inputs": [], "seed": {"renderer": "none"}},
+        },
+    }), encoding="utf-8")
+    (profiles / "ap.json").write_text(json.dumps({
+        "ssid": "${ssid}", "channel": "${channel}", "security": "${security}", "psk": "${psk}",
+    }), encoding="utf-8")
+    for name, endpoint in (
+        ("ethernet-ap", {"profile": "image:radio@1", "role": "ap", "interface_index": 1}),
+        ("ethernet-sta", {"profile": "image:radio@1", "role": "sta", "interface_index": 1}),
+        ("native-radio", {"profile": "builtin:vwifi-ath9k@1", "role": "ap"}),
+    ):
+        (templates / f"{name}.yml").write_text(json.dumps({
+            "type": "qemu", "name": name, "ethernet": 2, "image_aliases": ["img"],
+            "extras": {"wireless_endpoints": [{"id": "radio0", **endpoint}]},
+        }), encoding="utf-8")
+
+    def wireless_node(node_id, *, template="ethernet-ap", **kwargs):
+        return node(node_id, template=template, ethernet=2,
+                    interfaces=[{"id": 0, "name": "eth0"}, {"id": 1, "name": "eth1"}], **kwargs)
+
+    return wireless_node
 
 
 def test_three_host_limit_counts_pending_commands(cluster_env):
@@ -194,7 +238,7 @@ def test_start_releases_lab_and_quota_locks_before_slow_work(cluster_env, monkey
             finally:
                 locked.pop()
 
-        async def slow(host_id, node_data, publish):
+        async def slow(host_id, node_data, publish, *, templates=True):
             row = await db.get(ClusterPlacement, KEY)
             events.append((bool(locked), row.state, cluster_service.is_starting(*KEY)))
             # Deletion must not interleave with the unlocked part of a start.
@@ -217,7 +261,7 @@ def test_a_start_is_not_dispatched_after_the_node_changed_during_transfer(
         peer = await join(cluster_env, db)
         lab = write_lab(cluster_env, [node(1, placement_host_id=peer)])
 
-        async def interfere(*_args):
+        async def interfere(host_id, node_data, publish, *, templates=True):
             if change == "stop":
                 NodeRuntimeService().stop_node(lab, 1)
             elif change == "delete_node":
@@ -230,6 +274,479 @@ def test_a_start_is_not_dispatched_after_the_node_changed_during_transfer(
         host = cluster_env.hosts[peer]
         assert host.starts == 0
         assert cluster_registry.get(*KEY)["state"] == ("stopped" if change == "stop" else "failed")
+
+    run(cluster_env, scenario)
+
+
+@pytest.mark.parametrize(
+    ("template", "worker_caps", "expected"),
+    [
+        ("ethernet-ap", {"wireless": True}, "wireless_protocol_unsupported"),
+        (
+            "ethernet-ap", {"wireless": True, "wireless_protocol": "nova-v2"},
+            "wireless_protocol_unsupported",
+        ),
+        (
+            "native-radio", {"wireless": True, "wireless_protocol": "nova-v1", "wireless_ath9k": False},
+            "wireless_ath9k_unavailable",
+        ),
+    ],
+)
+def test_wireless_placement_refuses_incompatible_worker(cluster_env, radio_node, template, worker_caps, expected):
+    async def scenario(db):
+        peer = await join(cluster_env, db)
+        host = cluster_env.hosts[peer]
+        host.report["capabilities"].update(worker_caps)
+        await cluster_service.refresh_host(db, peer)
+        lab = write_lab(cluster_env, [radio_node(1, placement_host_id=peer, template=template)])
+        lab["wireless_domains"] = [{"id": "rf", "name": "Radio", "members": [
+            {"node_id": 1, "endpoint": "radio0"},
+        ]}]
+
+        error = await refused(start(db, lab), "pinned_host_unavailable")
+        assert expected in {item["reason"] for item in error.data["reasons"]}
+        assert cluster_registry.get(*KEY) is None
+        assert host.requests == []
+
+    run(cluster_env, scenario)
+
+
+def test_wireless_preflight_refusal_precedes_network_and_bulk_transfer(cluster_env, radio_node, monkeypatch):
+    from unittest.mock import Mock
+
+    async def scenario(db):
+        peer = await join(cluster_env, db)
+        host = cluster_env.hosts[peer]
+        host.report["capabilities"].update(wireless=True, wireless_protocol="nova-v1")
+        await cluster_service.refresh_host(db, peer)
+        lab = write_lab(
+            cluster_env, [radio_node(1, placement_host_id=peer)],
+            networks={"1": {"id": 1, "name": "lan", "type": "linux_bridge", "config": {}, "runtime": {}}},
+            links=[{"id": "lan-link", "from": {"node_id": 1, "interface_index": 0}, "to": {"network_id": 1}}],
+        )
+        lab["wireless_domains"] = [{"id": "rf", "name": "Radio", "members": [{
+            "node_id": 1, "endpoint": "radio0", "ssid": "Corp", "channel": 6,
+            "security": "wpa2", "psk": "NeverInPreflight",
+        }]}]
+
+        def worker_query(name, lab_id, node_id, args):
+            assert (name, lab_id, node_id) == ("wireless_preflight", LAB_ID, 1)
+            assert "NeverInPreflight" not in json.dumps(args)
+            raise ClusterError("wireless_profile_mismatch", "Install the matching wireless profile.")
+
+        monkeypatch.setattr(host, "query", worker_query)
+        sync = Mock()
+        monkeypatch.setattr(host, "sync_artifacts", sync)
+
+        await refused(start(db, lab), "wireless_profile_mismatch")
+        assert host.requests == []
+        assert host.network_calls == []
+        assert [[(e["root"], e["path"]) for e in call.args[0]] for call in sync.call_args_list] == [[
+            ("images", "qemu/img/wireless_profiles/ap.json"),
+            ("images", "qemu/img/wireless_profiles/radio@1.json"),
+            ("templates", "qemu/ethernet-ap.yml"),
+        ]]
+        placement = cluster_registry.get(*KEY)
+        assert placement["state"] == "failed"
+        assert placement["data_host_id"] is None
+
+    run(cluster_env, scenario)
+
+
+@pytest.mark.parametrize("fault", [None, "missing-module", "changed-module", "source-replaced", "conflicting-template"])
+def test_remote_wireless_start_verifies_only_joined_assets_with_existing_image(
+    cluster_env, radio_node, monkeypatch, fault,
+):
+    from wasmtime import wat2wasm
+
+    from app.services.runtime import wifi_domain
+
+    def module(result):
+        return bytes(wat2wasm(f"""
+            (module
+              (memory (export "memory") 1 1)
+              (func (export "buffer") (result i32) i32.const 0)
+              (func (export "event") (param i32 i32 i32) (result i32) i32.const {result}))
+        """))
+
+    wasm = module(0)
+    settings = cluster_env.settings
+    controller_templates = settings.USER_TEMPLATES_DIR / "paired"
+    controller_templates.mkdir()
+    template = controller_templates / "bundle.yml"
+    template.write_text(json.dumps({
+        "kind": "paired", "name": "bundle", "links": [],
+        "nodes": [{
+            "id": "radio", "kind": "qemu", "image": "img", "ethernet": 2,
+            "extras": {"wireless_endpoints": [
+                {"id": "unjoined", "profile": "template:unused@1", "role": "ap"},
+                {"id": "serial", "profile": "template:serial@1", "role": "ap"},
+            ]},
+        }],
+    }))
+    sidecars = controller_templates / "bundle" / "wireless_profiles"
+    sidecars.mkdir(parents=True)
+    for name in ("serial", "unused"):
+        (sidecars / f"{name}@1.json").write_text(json.dumps({
+            "attachment": "virtio-serial", "transport": "wasm", "receive": "guest",
+            "codec": {"kind": "wasm", "abi": 1, "module": f"{name}.wasm", "ports": [name]},
+            "roles": {"ap": {"inputs": [], "seed": {"renderer": "none"}}},
+        }))
+        (sidecars / f"{name}.wasm").write_bytes(wasm)
+    (settings.IMAGES_DIR / "qemu/img/wireless_profiles/unrelated.txt").write_text("not needed")
+    remote_roots = {
+        "templates": cluster_env.tmp / "worker-templates",
+        "images": cluster_env.tmp / "worker-images",
+    }
+    for directory in remote_roots.values():
+        directory.mkdir()
+    disk = remote_roots["images"] / "qemu/img/hda.qcow2"
+    disk.parent.mkdir(parents=True)
+    disk.write_bytes(b"worker's existing base image")
+    remote_template = remote_roots["templates"] / "paired/bundle.yml"
+    if fault == "conflicting-template":
+        remote_template.parent.mkdir()
+        remote_template.write_bytes(b"locally administered data")
+
+    def use_worker_paths(context):
+        context.setattr(settings, "IMAGES_DIR", remote_roots["images"])
+        context.setattr(settings, "USER_TEMPLATES_DIR", remote_roots["templates"])
+
+    async def scenario(db):
+        peer = await join(cluster_env, db)
+        host = cluster_env.hosts[peer]
+        host.report["capabilities"].update(wireless=True, wireless_protocol="nova-v1")
+        await cluster_service.refresh_host(db, peer)
+        lab = write_lab(cluster_env, [
+            radio_node(1, template="bundle__radio", placement_host_id=peer),
+            radio_node(2, placement_host_id=peer),
+        ])
+        lab["wireless_domains"] = [{"id": "rf", "name": "Radio", "members": [
+            {"node_id": 1, "endpoint": "serial"},
+            {"node_id": 2, "endpoint": "radio0"},
+        ]}]
+        (settings.LABS_DIR / "demo.json").write_text(json.dumps(lab))
+        monkeypatch.setattr(wifi_domain, "wireless_supported", lambda: True)
+        core = AgentCore(mirror_labs=True)
+
+        def sync(entries, progress=None):
+            with monkeypatch.context() as context:
+                use_worker_paths(context)
+                missing = core.check_artifacts(entries)
+            for entry in missing:
+                root, relative = entry["root"], entry["path"]
+                data = artifacts.safe_path(root, relative).read_bytes()
+                with monkeypatch.context() as context:
+                    use_worker_paths(context)
+                    if fault == "missing-module" and relative.endswith("/serial.wasm"):
+                        continue
+                    core.receive_artifact(root, relative, entry["sha256"], [data],
+                                          immutable=entry.get("immutable", False))
+                    if fault == "changed-module" and relative.endswith("/serial.wasm"):
+                        (remote_roots[root] / relative).write_bytes(module(1))
+
+        def query(name, lab_id, node_id, args):
+            json.dumps(args)
+            with monkeypatch.context() as context:
+                use_worker_paths(context)
+                return core.query(name, lab_id, node_id, args)
+
+        def resolve_image(node):
+            with monkeypatch.context() as context:
+                use_worker_paths(context)
+                return core.resolve_image(node)
+
+        monkeypatch.setattr(host, "sync_artifacts", sync)
+        monkeypatch.setattr(host, "resolve_image", resolve_image)
+        monkeypatch.setattr(host, "query", query)
+        if fault == "source-replaced":
+            manifest = artifacts.manifest
+
+            def replace_source(files, *, immutable=False):
+                if immutable:
+                    (sidecars / "serial.wasm").write_bytes(module(1))
+                return manifest(files, immutable=immutable)
+
+            monkeypatch.setattr(artifacts, "manifest", replace_source)
+        if fault:
+            reason = "artifact_conflict" if fault == "conflicting-template" else "wireless_profile_mismatch"
+            await refused(start(db, lab), reason)
+            assert host.requests == []
+            if fault == "conflicting-template":
+                assert remote_template.read_bytes() == b"locally administered data"
+            elif fault == "source-replaced":
+                assert not remote_template.exists()
+                assert not (disk.parent / "wireless_profiles").exists()
+            return
+
+        entry = await start(db, lab)
+        assert entry["state"] == "running"
+        assert host.starts == 1
+        serialized = json.dumps(host.requests[0])
+        assert "_wasm" not in serialized
+        assert disk.read_bytes() == b"worker's existing base image"
+        assert {path.relative_to(remote_roots["templates"]).as_posix()
+                for path in remote_roots["templates"].rglob("*") if path.is_file()} == {
+            "paired/bundle.yml", "paired/bundle/wireless_profiles/serial@1.json",
+            "paired/bundle/wireless_profiles/serial.wasm", "qemu/ethernet-ap.yml",
+        }
+        assert {path.relative_to(remote_roots["images"]).as_posix()
+                for path in remote_roots["images"].rglob("*") if path.is_file()} == {
+            "qemu/img/hda.qcow2", "qemu/img/wireless_profiles/radio@1.json",
+            "qemu/img/wireless_profiles/ap.json",
+        }
+        assert (remote_roots["templates"] / "paired/bundle/wireless_profiles/serial.wasm").read_bytes() == wasm
+
+    run(cluster_env, scenario)
+
+
+@pytest.mark.parametrize("outcome", ["approved", "refused", "superseded"])
+def test_shared_network_convergence_waits_for_wireless_preflight(cluster_env, radio_node, monkeypatch, outcome):
+    async def scenario(db):
+        peer = await join(cluster_env, db)
+        other = await join(cluster_env, db, "other")
+        host = cluster_env.hosts[peer]
+        host.report["capabilities"].update(wireless=True, wireless_protocol="nova-v1")
+        host.report["resources"]["cpu_count"] = 3
+        monkeypatch.setattr(cluster_env.settings, "CLUSTER_CPU_OVERCOMMIT", 1)
+        await cluster_service.refresh_host(db, peer)
+
+        owner_network = {"id": 1, "name": "lan", "type": "linux_bridge", "config": {},
+                         "runtime": {"bridge_name": "novabr1"}, "shared": True}
+        owner = write_lab(
+            cluster_env, [node(1, placement_host_id=other)], networks={"1": owner_network},
+            links=[{"id": "owner-link", "from": {"node_id": 1, "interface_index": 0},
+                    "to": {"network_id": 1}}],
+        )
+        await start(db, owner)
+        uid = f"{LAB_ID}.1"
+        [original] = (await db.execute(select(ClusterNetworkRecord))).scalars().all()
+        assert original.participants == [other]
+
+        lab = write_lab(
+            cluster_env, [
+                radio_node(1, placement_host_id=peer, ram=9000),
+                node(2, placement_host_id=peer, ram=9000),
+            ],
+            networks={"2": {**owner_network, "id": 2, "shared": False,
+                            "config": {"shared_network_id": f"shared-net:{LAB_ID}:1"}}},
+            links=[{"id": "joiner-link", "from": {"node_id": 1, "interface_index": 0},
+                    "to": {"network_id": 2}}],
+            path="joiner.json",
+        )
+        lab["id"] = "22222222-2222-2222-2222-222222222222"
+        lab["wireless_domains"] = [{"id": "rf", "name": "Radio", "members": [
+            {"node_id": 1, "endpoint": "radio0"},
+        ]}]
+        (cluster_env.settings.LABS_DIR / "joiner.json").write_text(json.dumps(lab))
+        loop = asyncio.get_running_loop()
+        queried, release = asyncio.Event(), threading.Event()
+
+        def worker_query(name, lab_id, node_id, _args):
+            assert (name, lab_id, node_id) == ("wireless_preflight", lab["id"], 1)
+            loop.call_soon_threadsafe(queried.set)
+            assert release.wait(10), "wireless preflight was not released"
+            if outcome == "refused":
+                raise ClusterError("wireless_profile_mismatch", "Install the matching wireless profile.")
+            return {"ok": True}
+
+        ensure_for_node = networks.ensure_for_node
+
+        async def ensure(session, data, node_id, host_id, guests_for):
+            if (data["id"], node_id) == (lab["id"], 1):
+                async with cluster_env.sessions() as observer:
+                    row = await observer.get(ClusterPlacement, (lab["id"], 1))
+                    assert row.networks == [uid]
+            return await ensure_for_node(session, data, node_id, host_id, guests_for)
+
+        async def launch():
+            async with cluster_env.sessions() as session:
+                return await cluster_service.start_node(
+                    session, lab, 1, lab_path="joiner.json", quota=None,
+                )
+
+        monkeypatch.setattr(host, "query", worker_query)
+        monkeypatch.setattr(networks, "ensure_for_node", ensure)
+        pending = asyncio.create_task(launch())
+        try:
+            await asyncio.wait_for(queried.wait(), 5)
+            async with cluster_env.sessions() as observer:
+                row = await observer.get(ClusterPlacement, (lab["id"], 1))
+                assert (row.state, row.networks) == ("reserved", [])
+            error = await refused(
+                cluster_service.start_node(db, lab, 2, lab_path="joiner.json", quota=None),
+                "pinned_host_unavailable",
+            )
+            assert {reason["reason"] for reason in error.data["reasons"]} == {
+                "insufficient_cpu", "insufficient_ram",
+            }
+            await cluster_service.converge_networks(db)
+            await db.refresh(original)
+            assert original.participants == [other]
+            assert host.network_calls == []
+            if outcome == "superseded":
+                NodeRuntimeService().stop_node(lab, 1)
+        finally:
+            release.set()
+            [result] = await asyncio.gather(pending, return_exceptions=True)
+
+        await cluster_service.converge_networks(db)
+        await db.refresh(original)
+        if outcome == "approved":
+            assert result["host_id"] == peer
+            assert set(original.participants) == {other, peer}
+            assert host.starts == 1
+        else:
+            assert isinstance(result, ClusterError)
+            assert result.reason == (
+                "wireless_profile_mismatch" if outcome == "refused" else "operation_superseded"
+            )
+            assert original.participants == [other]
+            assert host.network_calls == []
+            assert host.starts == 0
+
+    run(cluster_env, scenario)
+
+
+def test_wireless_resume_keeps_existing_network_when_preflight_refuses_new_links(cluster_env, radio_node, monkeypatch):
+    async def scenario(db):
+        peer = await join(cluster_env, db)
+        host = cluster_env.hosts[peer]
+        host.report["capabilities"].update(wireless=True, wireless_protocol="nova-v1")
+        await cluster_service.refresh_host(db, peer)
+        lab = write_lab(
+            cluster_env, [radio_node(1, placement_host_id=peer)],
+            networks={"1": {"id": 1, "name": "old", "type": "linux_bridge", "config": {},
+                            "runtime": {"bridge_name": "novabr1"}}},
+            links=[{"id": "old-link", "from": {"node_id": 1, "interface_index": 0},
+                    "to": {"network_id": 1}}],
+        )
+        lab["wireless_domains"] = [{"id": "rf", "name": "Radio", "members": [
+            {"node_id": 1, "endpoint": "radio0"},
+        ]}]
+        lab_path = cluster_env.settings.LABS_DIR / "demo.json"
+        lab_path.write_text(json.dumps(lab))
+        monkeypatch.setattr(host, "query", lambda *_args: {"ok": True})
+        await start(db, lab)
+        [previous_start] = host.requests
+        # The agent can prove the node is stopped but has lost the operation journal.
+        host.running.pop(KEY)
+        host.journal.clear()
+
+        lab["networks"]["2"] = {"id": 2, "name": "new", "type": "linux_bridge", "config": {},
+                                "runtime": {"bridge_name": "novabr2"}}
+        lab["links"] = [{"id": "new-link", "from": {"node_id": 1, "interface_index": 0},
+                         "to": {"network_id": 2}}]
+        lab_path.write_text(json.dumps(lab))
+
+        def worker_query(_name, _lab_id, _node_id, _args):
+            raise ClusterError("wireless_profile_mismatch", "Install the matching wireless profile.")
+
+        monkeypatch.setattr(host, "query", worker_query)
+        await refused(start(db, lab), "wireless_profile_mismatch")
+        row = await db.get(ClusterPlacement, KEY)
+        await db.refresh(row)
+        assert (row.host_id, row.operation_id, row.state, row.networks) == (
+            peer, previous_start["operation_id"], "unknown", [f"{LAB_ID}.1"],
+        )
+        assert await networks.converge(db, f"{LAB_ID}.2", set(), lab=lab, network_id=2) is None
+        await cluster_service.converge_networks(db)
+        [record] = (await db.execute(select(ClusterNetworkRecord))).scalars().all()
+        assert (record.network_uid, record.participants) == (f"{LAB_ID}.1", [peer])
+        assert host.requests == [previous_start]
+
+    run(cluster_env, scenario)
+
+
+def test_wireless_start_scopes_other_hosts_domains_out_of_preflight_and_launch(cluster_env, radio_node, monkeypatch):
+    async def scenario(db):
+        peer = await join(cluster_env, db)
+        other = await join(cluster_env, db, "other")
+        host = cluster_env.hosts[peer]
+        host.report["capabilities"].update(wireless=True, wireless_protocol="nova-v1")
+        await cluster_service.refresh_host(db, peer)
+        lab = write_lab(cluster_env, [
+            radio_node(1, placement_host_id=peer),
+            radio_node(2, placement_host_id=other, template="native-radio"),
+        ])
+        lab["wireless_domains"] = [
+            {"id": "rf1", "name": "First", "members": [{"node_id": 1, "endpoint": "radio0"}]},
+            {"id": "rf2", "name": "Other", "members": [{"node_id": 2, "endpoint": "radio0"}]},
+        ]
+        (cluster_env.settings.LABS_DIR / "demo.json").write_text(json.dumps(lab))
+        from app.services.runtime import wifi_domain
+
+        monkeypatch.setattr(wifi_domain, "wireless_supported", lambda: True)
+        core = AgentCore(mirror_labs=True)
+        monkeypatch.setattr(host, "query", core.query)
+
+        entry = await start(db, lab)
+        assert entry["host_id"] == peer and host.starts == 1
+        assert [domain["id"] for domain in host.requests[0]["lab"]["wireless_domains"]] == ["rf1"]
+        assert cluster_env.hosts[other].requests == []
+        assert len(lab["wireless_domains"]) == 2
+
+    run(cluster_env, scenario)
+
+
+def test_wireless_placement_refuses_peer_pin_even_with_a_data_holder(cluster_env, radio_node):
+    async def scenario(db):
+        peer = await join(cluster_env, db)
+        other = await join(cluster_env, db, "other")
+        lab = write_lab(cluster_env, [
+            radio_node(1, placement_host_id=peer),
+            radio_node(2, placement_host_id=peer, template="ethernet-sta"),
+            radio_node(3, placement_host_id=other, template="ethernet-sta"),
+        ])
+        lab["wireless_domains"] = [{"id": "rf", "name": "Radio", "members": [
+            {"node_id": index, "endpoint": "radio0"} for index in (1, 2, 3)
+        ]}]
+        cluster_registry.put({
+            "lab_id": LAB_ID, "node_id": 2, "lab_path": "demo.json",
+            "host_id": peer, "data_host_id": peer, "state": "stopped", "revision": 1,
+            "operation_id": "previous-start",
+        })
+
+        await refused(start(db, lab), "wireless_cross_host")
+        assert not cluster_env.hosts[peer].requests
+        assert not cluster_env.hosts[other].requests
+
+    run(cluster_env, scenario)
+
+
+@pytest.mark.parametrize("wiped", [False, True], ids=["disk-holder", "wiped-peer"])
+def test_wireless_peer_pin_takes_precedence_over_old_assignment_only_after_wipe(
+    cluster_env, radio_node, monkeypatch, wiped,
+):
+    async def scenario(db):
+        peer = await join(cluster_env, db)
+        other = await join(cluster_env, db, "other")
+        host = cluster_env.hosts[peer]
+        host.report["capabilities"].update(wireless=True, wireless_protocol="nova-v1")
+        await cluster_service.refresh_host(db, peer)
+        lab = write_lab(cluster_env, [
+            radio_node(1, placement_host_id=peer),
+            radio_node(2, placement_host_id=peer, template="ethernet-sta"),
+        ])
+        await start(db, lab, 2)
+        runtime = NodeRuntimeService()
+        runtime.stop_node(lab, 2)
+        if wiped:
+            runtime.wipe_node(lab, 2)
+        lab["nodes"]["2"].update(assigned_host_id=peer, placement_host_id=other)
+        lab["wireless_domains"] = [{"id": "rf", "name": "Radio", "members": [
+            {"node_id": 1, "endpoint": "radio0"},
+            {"node_id": 2, "endpoint": "radio0"},
+        ]}]
+        (cluster_env.settings.LABS_DIR / "demo.json").write_text(json.dumps(lab))
+        monkeypatch.setattr(host, "query", lambda *_args: {"ok": True})
+
+        if wiped:
+            await refused(start(db, lab), "wireless_cross_host")
+            assert KEY not in host.running
+        else:
+            assert (await start(db, lab))["host_id"] == peer
+            assert KEY in host.running
 
     run(cluster_env, scenario)
 

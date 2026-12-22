@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import time
 
-from fastapi import APIRouter, Depends, File, Request, UploadFile
+from fastapi import APIRouter, Depends, Request
 from python_multipart.exceptions import MultipartParseError
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
@@ -43,7 +43,6 @@ from app.services.icon_assets import MAX_ICON_BYTES, MAX_ICON_UPLOAD_BYTES, Icon
 from app.services.icon_library_service import IconLibraryError, IconLibraryService
 from app.services.image_library_service import (
     FILESYSTEM_IMAGE_TYPES,
-    MAX_TEMPLATE_YAML_BYTES,
     ImageLibraryError,
     ImageLibraryService,
     ImageNameConflict,
@@ -55,6 +54,7 @@ from app.services.image_library_service import (
     editable_template_extras_schema,
 )
 from app.services.template_service import ImageUploadConflict, TemplateError, TemplateService
+from app.services.wireless_bundle import MAX_BUNDLE_BYTES, MAX_TEMPLATE_YAML_BYTES
 
 router = APIRouter(
     prefix="/api/library",
@@ -170,7 +170,7 @@ async def create_library_template(
     service = ImageLibraryService()
     payload = body.model_dump(exclude_unset=True, exclude={"type", "key"})
     try:
-        created = service.create_template(body.type, body.key, payload)
+        created = await run_in_threadpool(service.create_template, body.type, body.key, payload)
     except TemplateUpdateInvalid as exc:
         return _fail(str(exc), code=422)
     except TemplateConflict as exc:
@@ -180,22 +180,53 @@ async def create_library_template(
     return await _template_created(created, current_user.username, via="form")
 
 
-@router.post("/templates/upload")
+@router.post(
+    "/templates/upload",
+    openapi_extra={
+        "requestBody": {
+            "required": True,
+            "content": {
+                "multipart/form-data": {
+                    "schema": {
+                        "type": "object",
+                        "required": ["file"],
+                        "properties": {"file": {"type": "string", "format": "binary"}},
+                    },
+                },
+            },
+        },
+    },
+)
 async def upload_library_template(
-    file: UploadFile = File(...),
+    request: Request,
     current_user: UserRead = Depends(get_current_admin),
 ):
     service = ImageLibraryService()
     try:
-        content = await file.read(MAX_TEMPLATE_YAML_BYTES + 1)
-        created = service.upload_template(file.filename or "", content)
+        async with await _bounded_form(
+            request,
+            limit=MAX_BUNDLE_BYTES + 32 * 1024,
+            too_large="Template upload exceeds the request size limit.",
+        ) as form:
+            file = form.get("file")
+            if not isinstance(file, MultipartUploadFile):
+                return _fail("Choose one template YAML or ZIP file.", code=422)
+            filename = file.filename or ""
+            is_zip = filename.lower().endswith(".zip")
+            limit = MAX_BUNDLE_BYTES if is_zip else MAX_TEMPLATE_YAML_BYTES
+            content = await file.read(limit + 1)
+        created = await run_in_threadpool(service.upload_template, filename, content)
+    except _UploadTooLarge as exc:
+        return _fail(str(exc), code=413)
+    except (MultiPartException, MultipartParseError):
+        return _fail("Upload one template YAML or ZIP file.", code=422)
     except TemplateUpdateInvalid as exc:
         return _fail(str(exc), code=422)
     except TemplateConflict as exc:
         return _fail(str(exc), code=409)
     except ImageLibraryError as exc:
         return _fail(str(exc))
-    return await _template_created(created, current_user.username, via="yaml")
+    return await _template_created(created, current_user.username, via="zip" if is_zip else "yaml")
 
 
 @router.get("/images")
@@ -273,9 +304,9 @@ async def _bounded_form(request: Request, *, limit: int, too_large: str):
         raise _UploadTooLarge(too_large)
     body = bytearray()
     async for chunk in request.stream():
-        body += chunk
-        if len(body) > limit:
+        if len(body) + len(chunk) > limit:
             raise _UploadTooLarge(too_large)
+        body += chunk
     delivered = False
 
     async def receive() -> dict[str, Any]:
@@ -477,7 +508,7 @@ async def edit_library_template(
         # when the edit left it alone.
         fields = (*updates, "name")
         before = _template_fields(template_type, template_key, fields)
-        updated = service.update_template(template_type, template_key, updates)
+        updated = await run_in_threadpool(service.update_template, template_type, template_key, updates)
         after = _template_fields(template_type, template_key, fields)
     except TemplateUpdateInvalid as exc:
         return _fail(str(exc), code=422)
@@ -525,7 +556,7 @@ async def delete_library_template(
 ):
     service = ImageLibraryService()
     try:
-        removed = service.delete_template(template_type, template_key)
+        removed = await run_in_threadpool(service.delete_template, template_type, template_key)
     except TemplateReferenced as exc:
         return _fail(str(exc), code=409, data={"references": exc.references})
     except TemplateConflict as exc:

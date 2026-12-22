@@ -24,18 +24,21 @@ import math
 import os
 import re
 import shlex
+from contextlib import nullcontext, suppress
 from pathlib import Path
 from stat import S_IMODE
 from tempfile import NamedTemporaryFile
 from threading import Lock
 from types import SimpleNamespace
 from typing import Any, Iterator
+from uuid import UUID
 
 import yaml
 
 from app.services.lab_paths import iter_lab_json_files
 from app.config import get_settings
 from app.schemas.node import validate_console_mode_for_type
+from app.services import qemu_versions, wireless_bundle
 from app.services.icon_library_service import is_registered_icon
 from app.services.template_service import (
     ICON_TYPE_TO_FILENAME,
@@ -73,7 +76,13 @@ _TEMPLATE_INT_FIELDS = {"cpu", "ram", "ethernet", "cpulimit"}
 _INSTANCE_EXTRA_FIELDS = {"uuid", "firstmac"}
 _TEMPLATE_CAPABILITY_FIELDS = {"hotplug", "max_nics", "machine"}
 _TEMPLATE_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,119}")
-MAX_TEMPLATE_YAML_BYTES = 256 * 1024
+_BUNDLE_ENGINE_FIELDS = {
+    "architecture", "boot_order", "cpulimit", "disk_bus", "firstmac", "nested_virt",
+    "qemu_nic", "qemu_version", "uuid",
+}
+_BUNDLE_FIELDS = TEMPLATE_EDITABLE_FIELDS | _BUNDLE_ENGINE_FIELDS | {
+    "type", "kind", "wireless_endpoint_versions", "config", "console_profile", "config_backup",
+}
 _template_edit_lock = Lock()
 _ICON_UNREGISTERED = "icon must be a PNG or SVG uploaded to the icon library, or null to use the category default."
 
@@ -204,14 +213,25 @@ def _write_template_atomically(
             os.fsync(stream.fileno())
         if create:
             os.link(temporary, target)
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                # Retire only the link we made; an operator may have replaced the target.
+                with suppress(FileNotFoundError):
+                    if os.path.samestat(temporary.lstat(), target.lstat()):
+                        target.unlink()
+                raise
         else:
             if target.exists():
                 temporary.chmod(S_IMODE(target.stat().st_mode))
             temporary.replace(target)
+        temporary = None
     finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
-        invalidate_template_cache()
+        try:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+        finally:
+            invalidate_template_cache()
 
 
 def _validate_template_path(target: Path, template_service: TemplateService) -> None:
@@ -227,7 +247,7 @@ def _validate_template_path(target: Path, template_service: TemplateService) -> 
 
 
 def _read_template_yaml(content: bytes) -> dict[str, Any]:
-    if len(content) > MAX_TEMPLATE_YAML_BYTES:
+    if len(content) > wireless_bundle.MAX_TEMPLATE_YAML_BYTES:
         raise TemplateUpdateInvalid("Template YAML files must be 256 KiB or smaller.")
     try:
         payload = yaml.safe_load(content)
@@ -307,6 +327,33 @@ def _validate_new_template(
         if getattr(template, field) < minimum:
             raise TemplateUpdateInvalid(f"{field} must be an integer of at least {minimum}.")
     return template
+
+
+def _validate_bundle_fields(payload: dict[str, Any], template: TemplateDefinition) -> None:
+    if extra_fields := (payload.keys() - _BUNDLE_FIELDS) | (
+        template.extras.keys() - _BUNDLE_ENGINE_FIELDS - {"wireless_endpoints"}
+    ):
+        raise TemplateUpdateInvalid(f"Template ZIP has unsupported settings: {', '.join(sorted(extra_fields))}.")
+    for field in _extras_schema_for("qemu", template.extras):
+        key = field["key"]
+        if key not in template.extras:
+            continue
+        value = template.extras[key]
+        if key == "qemu_version":
+            if not isinstance(value, str) or (value and not qemu_versions._VERSION_DIR_RE.fullmatch(value)):
+                raise TemplateUpdateInvalid("extras.qemu_version must name a managed QEMU version.")
+        elif key == "nested_virt" and isinstance(value, bool):
+            continue
+        else:
+            _validate_engine_value(field, value)
+            if key == "uuid" and value:
+                try:
+                    if str(UUID(value)) != value.lower():
+                        raise ValueError
+                except ValueError as exc:
+                    raise TemplateUpdateInvalid("extras.uuid must be a hyphenated UUID.") from exc
+            if key == "firstmac" and value and not re.fullmatch(r"(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}", value):
+                raise TemplateUpdateInvalid("extras.firstmac must be a colon-separated MAC address.")
 
 
 def _patched_template_payload(
@@ -739,7 +786,13 @@ class ImageLibraryService:
     # Template management
     # ------------------------------------------------------------------
     def create_template(
-        self, template_type: str, key: str, payload: dict[str, Any], *, icon_must_be_registered: bool = True
+        self,
+        template_type: str,
+        key: str,
+        payload: dict[str, Any],
+        *,
+        icon_must_be_registered: bool = True,
+        bundle_assets: dict[str, bytes] | None = None,
     ) -> dict[str, Any]:
         """Write a new user template.
 
@@ -759,6 +812,8 @@ class ImageLibraryService:
             template_type = template_service._normalize_type(template_type)
         except TemplateError as exc:
             raise TemplateUpdateInvalid(str(exc)) from exc
+        if bundle_assets is not None and template_type != "qemu":
+            raise TemplateUpdateInvalid("Template ZIP uploads require a standalone QEMU template.")
         if payload.get("kind") == "paired":
             raise TemplateUpdateInvalid("Upload a standalone QEMU, Docker, IOL or Dynamips template.")
         user_dir = template_service.user_templates_dir
@@ -777,28 +832,50 @@ class ImageLibraryService:
                 for template in template_service._load_templates()
             ):
                 raise TemplateConflict(f"Template {key} ({template_type}) already exists.")
-            validated = _validate_new_template(
-                template_service, template_type, target, payload, icon_must_be_registered=icon_must_be_registered
-            )
             try:
-                _write_template_atomically(target, payload, create=True)
+                validated = _validate_new_template(
+                    template_service, template_type, target, payload, icon_must_be_registered=icon_must_be_registered
+                )
+            except TemplateUpdateInvalid as exc:
+                if bundle_assets is not None:
+                    raise TemplateUpdateInvalid(str(exc).replace(str(target), target.name)) from exc
+                raise
+            publication = nullcontext()
+            if bundle_assets is not None:
+                _validate_bundle_fields(payload, validated)
+                publication = wireless_bundle.publish_assets(target, validated, bundle_assets)
+            try:
+                with publication:
+                    _write_template_atomically(target, payload, create=True)
             except FileExistsError as exc:
-                raise TemplateConflict(f"Template {key} ({template_type}) already exists.") from exc
-            except (OSError, ValueError, yaml.YAMLError) as exc:
+                detail = " or its wireless resource directory" if bundle_assets is not None else ""
+                raise TemplateConflict(f"Template {key} ({template_type}){detail} already exists.") from exc
+            except ValueError as exc:
+                if bundle_assets is not None:
+                    raise TemplateUpdateInvalid(str(exc)) from exc
+                raise ImageLibraryError("Failed to write the template.") from exc
+            except (OSError, yaml.YAMLError) as exc:
                 raise ImageLibraryError("Failed to write the template.") from exc
             return {**validated.as_response(), "source": validated.source}
 
     def upload_template(self, filename: str, content: bytes) -> dict[str, Any]:
         path = Path(filename)
-        if path.suffix.lower() not in {".yml", ".yaml"} or any(
-            character in filename for character in ("/", "\\", "\0")
-        ):
-            raise TemplateUpdateInvalid("Choose a template file ending in .yml or .yaml.")
+        suffix = path.suffix.lower()
+        if suffix not in {".yml", ".yaml", ".zip"} or any(character in filename for character in ("/", "\\", "\0")):
+            raise TemplateUpdateInvalid("Choose a template file ending in .yml, .yaml, or .zip.")
+        key, assets = path.stem, None
+        if suffix == ".zip":
+            try:
+                key, content, assets = wireless_bundle.read_bundle(content)
+            except ValueError as exc:
+                raise TemplateUpdateInvalid(str(exc)) from exc
         payload = _read_template_yaml(content)
         template_type = payload.get("type") or payload.get("kind")
         if not isinstance(template_type, str) or not template_type.strip():
             raise TemplateUpdateInvalid("Template YAML must declare a template type.")
-        return self.create_template(template_type, path.stem, payload, icon_must_be_registered=False)
+        return self.create_template(
+            template_type, key, payload, icon_must_be_registered=False, bundle_assets=assets,
+        )
 
     def update_template(
         self, template_type: str, key: str, updates: dict[str, Any]
@@ -886,8 +963,8 @@ class ImageLibraryService:
             if references:
                 raise TemplateReferenced(key, references)
             try:
-                target.unlink()
-            except OSError as exc:
+                wireless_bundle.delete_template(target)
+            except (OSError, ValueError) as exc:
                 raise ImageLibraryError("Failed to remove the template.") from exc
             finally:
                 invalidate_template_cache()

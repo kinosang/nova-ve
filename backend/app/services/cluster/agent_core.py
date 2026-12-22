@@ -28,11 +28,12 @@ import psutil
 
 from app.config import get_settings
 from app.services import host_net
-from app.services.cluster import artifacts
+from app.services.cluster import artifacts, wireless_start
 from app.services.cluster.protocol import PROTOCOL_VERSION, RELEASE_VERSION, ClusterError
 from app.services.node_runtime_service import (
     NodeRuntimeError,
     NodeRuntimeService,
+    VwifiUnavailableError,
     local_execution,
 )
 
@@ -86,6 +87,17 @@ def _read_json(path: Path) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
+def _wireless_capabilities(*, probe_ath9k: bool) -> dict[str, Any]:
+    from app.services import qemu_versions
+    from app.services.runtime import wifi_domain
+
+    return {
+        "wireless": wifi_domain.wireless_supported(),
+        "wireless_protocol": wireless_start.PROTOCOL,
+        "wireless_ath9k": probe_ath9k and qemu_versions.vwifi_available(),
+    }
+
+
 def cluster_network_module():
     """The overlay implementation, or a visible refusal when this build lacks it."""
     try:
@@ -127,7 +139,7 @@ class AgentCore:
         if not self.mirror_labs:
             return
         lab_id = safe_id(lab.get("id"))
-        _write_json(get_settings().LABS_DIR / f"{lab_id}.json", lab)
+        _write_json(get_settings().LABS_DIR / f"{lab_id}.json", wireless_start.without_secrets(lab))
 
     def load_lab(self, lab_id: str) -> dict[str, Any]:
         data = _read_json(get_settings().LABS_DIR / f"{safe_id(lab_id)}.json")
@@ -201,13 +213,46 @@ class AgentCore:
     ) -> dict[str, Any]:
         runtime = NodeRuntimeService()
         outcome: dict[str, Any] = {"state": "succeeded", "error": None}
+        guarded_start = action == "start" and (
+            "wireless_start" in request or "wireless_secrets" in request
+            or wireless_start.domains_for_node(lab, node_id)
+        )
+        wireless_secrets = None
         try:
-            # A stop needs no definition on disk, and a reconciliation fence
-            # carries a one-node stub: neither may replace the mirrored lab
-            # that other running nodes depend on.
-            if action != "stop":
+            # A stop fence may carry a one-node stub while other nodes need the full mirror.
+            if action != "stop" and not guarded_start:
                 self.save_lab(lab)
-            if action == "start":
+            if guarded_start:
+                lab = wireless_start.without_secrets(lab)
+                expected = request.get("wireless_start")
+                host_id = self._wireless_target(lab, node_id, expected)
+                if self.mirror_labs:
+                    wireless_secrets = request.get("wireless_secrets", {})
+                    if not isinstance(wireless_secrets, dict) or any(
+                        not isinstance(value, str) for value in wireless_secrets.values()
+                    ):
+                        raise ClusterError("invalid_request", "Invalid wireless secrets.", status=400)
+
+                def preflight(members: list[dict[str, Any]]) -> None:
+                    from app.services import wireless
+
+                    self._verify_wireless_start(members, host_id, expected, probe_ath9k=True)
+                    if wireless_secrets:
+                        allowed = {
+                            wireless.secret_name(lab_id, node_id, member["endpoint"])
+                            for member in members
+                            if "psk" in member["inputs"] and member.get("security") == "wpa2"
+                        }
+                        if wireless_secrets.keys() - allowed:
+                            raise ClusterError(
+                                "invalid_request", "Wireless secrets do not belong to this start.", status=400
+                            )
+                    self.save_lab(lab)
+
+                runtime.start_node(
+                    lab, node_id, wireless_secrets=wireless_secrets, wireless_preflight=preflight,
+                )
+            elif action == "start":
                 runtime.start_node(lab, node_id)
             elif action == "stop":
                 runtime.stop_node(lab, node_id, confirm_stopped=bool(request.get("confirm_stopped")))
@@ -229,12 +274,19 @@ class AgentCore:
             else:
                 outcome["links"] = self._reconcile_links(runtime, lab, lab_id, node_id)
         except Exception as exc:  # noqa: BLE001 - every failure is reported, never lost
+            if wireless_secrets and not isinstance(exc, ClusterError):
+                message = "Wireless start failed while applying private configuration."
+            else:
+                message = str(exc) or type(exc).__name__
             if not isinstance(exc, (NodeRuntimeError, host_net.HostNetError, ClusterError, FileNotFoundError)):
-                _logger.exception("operation %s failed for %s/%s", action, lab_id, node_id)
+                if guarded_start:
+                    _logger.error("wireless start failed for %s/%s (%s)", lab_id, node_id, type(exc).__name__)
+                else:
+                    _logger.exception("operation %s failed for %s/%s", action, lab_id, node_id)
             outcome = {
                 "state": "failed",
-                "error": str(exc) or type(exc).__name__,
-                "reason": getattr(exc, "reason", None) if isinstance(exc, ClusterError) else None,
+                "error": message,
+                "reason": exc.reason if isinstance(exc, ClusterError) else None,
             }
         # The observed result, not the requested one.
         outcome["running"] = self._liveness(runtime, lab_id, node_id)
@@ -431,6 +483,7 @@ class AgentCore:
                 capture = module.capture_capability()
             except Exception:  # noqa: BLE001 - an optional feature must not hide health
                 _logger.warning("capture capability probe failed", exc_info=True)
+        wireless_caps = _wireless_capabilities(probe_ath9k=True)
         interfaces = {
             name: {"rx_bytes": io.bytes_recv, "tx_bytes": io.bytes_sent,
                    "rx_dropped": io.dropin, "tx_dropped": io.dropout}
@@ -450,6 +503,7 @@ class AgentCore:
                 },
                 "kvm": kvm,
                 "overlay": overlay,
+                **wireless_caps,
                 "iourc": iourc,
                 "capture": bool(capture.get("available")),
                 "capture_detail": capture,
@@ -474,10 +528,22 @@ class AgentCore:
 
     @as_host
     def query(self, name: str, lab_id: str, node_id: int, args: dict[str, Any]) -> Any:
-        runtime = NodeRuntimeService()
         lab_id = safe_id(lab_id)
         lab = args.get("lab") or self.load_lab(lab_id)
         try:
+            if name == "wireless_preflight":
+                if lab.get("id") != lab_id:
+                    raise ClusterError("invalid_request", "Wireless preflight lab does not match.", status=400)
+                expected = args.get("wireless_start")
+                host_id = self._wireless_target(lab, node_id, expected)
+                members = wireless_start.members_for_start(lab, node_id)
+                self._verify_wireless_start(members, host_id, expected, probe_ath9k=False)
+                try:
+                    NodeRuntimeService.resolve_wireless_qemu(lab["nodes"][str(node_id)], members)
+                except VwifiUnavailableError as exc:
+                    raise ClusterError("wireless_ath9k_unavailable", str(exc)) from exc
+                return {"ok": True}
+            runtime = NodeRuntimeService()
             if name == "console":
                 return runtime.console_info(lab, node_id, mode=args.get("mode") or "primary")
             if name == "logs":
@@ -497,9 +563,66 @@ class AgentCore:
                     return runtime.list_config_backups(lab, node_id)
                 except ConfigBackupError as exc:
                     raise ClusterError(exc.reason, exc.message, status=exc.status) from exc
+            if name == "wireless_sync":
+                return self._wireless_sync(lab, args)
+            if name == "wireless_status":
+                from app.services.runtime import wifi_domain
+
+                return wifi_domain.domain_status(lab)
+            if name == "wireless_cleanup":
+                from app.services.runtime import wifi_domain
+
+                wifi_domain.cleanup_lab(lab)
+                return {"ok": True}
         except NodeRuntimeError as exc:
             raise ClusterError("runtime_error", str(exc), status=400) from exc
         raise ClusterError("invalid_request", f"Unknown query {name!r}.", status=400)
+
+    @staticmethod
+    def _wireless_target(lab: dict[str, Any], node_id: int, expected: Any) -> str:
+        if not isinstance(expected, dict) or expected.get("protocol") != wireless_start.PROTOCOL:
+            raise ClusterError("wireless_protocol_unsupported", "The controller must use the current wireless protocol.")
+        host_id = safe_id(expected.get("host_id"))
+        domains = wireless_start.domains_for_node(lab, node_id)
+        node = (lab.get("nodes") or {}).get(str(node_id)) or {}
+        if not domains or node.get("type") != "qemu":
+            raise ClusterError("wireless_profile_mismatch", "The node has no QEMU wireless memberships.")
+        wireless_start.assert_same_host(lab, domains, host_id)
+        return host_id
+
+    @staticmethod
+    def _verify_wireless_start(
+        members: list[dict[str, Any]], host_id: str, expected: dict[str, Any], *, probe_ath9k: bool,
+    ) -> None:
+        if not members or expected != wireless_start.intent(members, host_id):
+            raise ClusterError(
+                "wireless_profile_mismatch",
+                "Wireless profiles or endpoint settings differ on the compute host. Install matching definitions.",
+            )
+        ath9k = probe_ath9k and wireless_start.needs_ath9k(members)
+        refusal = wireless_start.capability_refusal(_wireless_capabilities(probe_ath9k=ath9k), ath9k=ath9k)
+        if refusal:
+            raise ClusterError(refusal["reason"], f"This host: {refusal['message']}")
+
+    def _wireless_sync(self, lab: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
+        from app.services.runtime import wifi_domain
+
+        if not wifi_domain.wireless_supported():
+            raise ClusterError(
+                "wireless_unavailable",
+                "Wireless simulation is not supported on this compute host.",
+                status=409,
+            )
+        target_host = safe_id(args.get("host_id"))
+        domains = [domain for domain in lab.get("wireless_domains") or [] if isinstance(domain, dict)]
+        wireless_start.assert_same_host(lab, domains, target_host)
+        lab = wireless_start.without_secrets(lab)
+        self.save_lab(lab)
+        revision = int(args.get("revision") or 0)
+        try:
+            return wifi_domain.sync_domains(lab, revision)
+        except (ValueError, RuntimeError, OSError) as exc:
+            raise ClusterError("wireless_sync_failed", str(exc), status=400) from exc
 
     @as_host
     def open_iol_snapshot(self, lab: dict[str, Any], node_id: int):
@@ -567,8 +690,8 @@ class AgentCore:
     def check_artifacts(self, entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
         return artifacts.missing(entries)
 
-    def receive_artifact(self, root: str, path: str, sha256: str, chunks) -> None:
-        artifacts.receive(root, path, sha256, chunks)
+    def receive_artifact(self, root: str, path: str, sha256: str, chunks, *, immutable: bool = False) -> None:
+        artifacts.receive(root, path, sha256, chunks, immutable=immutable)
 
     def load_docker_image(self, chunks) -> None:
         artifacts.docker_load(chunks)

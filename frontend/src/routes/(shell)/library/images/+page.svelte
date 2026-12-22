@@ -313,7 +313,7 @@
             on:click={() => openTemplateAction({ kind: 'upload' })}
           >
             <Upload class="h-3 w-3" />
-            Upload YAML
+            Upload template
           </button>
         {:else}
           <button
@@ -595,6 +595,7 @@
     error={templateSaveError}
     on:create={handleTemplateCreate}
     on:upload={handleTemplateUpload}
+    on:filechange={() => (templateSaveError = '')}
     on:remove={handleTemplateRemove}
     on:close={() => (templateAction = null)}
   />
